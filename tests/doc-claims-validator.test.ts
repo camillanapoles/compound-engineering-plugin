@@ -6,7 +6,6 @@ import path from "node:path"
 
 const SKILL_DIRS = [
   path.join(__dirname, "../skills/ce-compound"),
-  path.join(__dirname, "../skills/ce-compound-refresh"),
 ] as const
 
 function scriptPath(skillDir: string): string {
@@ -16,15 +15,30 @@ function scriptPath(skillDir: string): string {
 function runValidator(
   skillDir: string,
   docPath: string,
+  env?: NodeJS.ProcessEnv,
 ): { code: number; stdout: string; stderr: string } {
   const result = spawnSync("python3", [scriptPath(skillDir), docPath], {
     encoding: "utf8",
+    env,
   })
   return {
     code: result.status ?? -1,
     stdout: result.stdout ?? "",
     stderr: result.stderr ?? "",
   }
+}
+
+// Forces Python's locale codec off UTF-8 (cp1252 on Windows, ascii here):
+// PYTHONCOERCECLOCALE=0 stops C -> C.UTF-8 promotion, PYTHONUTF8=0 keeps
+// UTF-8 mode off.
+const NON_UTF8_LOCALE = {
+  PATH: process.env.PATH,
+  SYSTEMROOT: process.env.SYSTEMROOT,
+  LC_ALL: "C",
+  LANG: "C",
+  LC_CTYPE: "C",
+  PYTHONUTF8: "0",
+  PYTHONCOERCECLOCALE: "0",
 }
 
 function sh(cwd: string, cmd: string, args: string[]): string {
@@ -140,14 +154,140 @@ describe("validate-doc-claims script", () => {
         expect(result.stdout).not.toContain("FLAG")
       })
 
-      test("flags a cited path that exists nowhere", () => {
+      test("flags a cited path that exists nowhere, naming the search base as repo-scoped", () => {
         const docPath = writeRepoDoc(
           "The handler is `src/does-not-exist.ts` in the tree.\n",
         )
         const result = runValidator(skillDir, docPath)
         expect(result.code).toBe(1)
         expect(result.stdout).toContain("FLAG path `src/does-not-exist.ts`")
-        expect(result.stdout).toContain("not found")
+        expect(result.stdout).toContain("not found under ")
+        expect(result.stdout).toContain(path.basename(repo))
+        expect(result.stdout).toContain(
+          "Only that location was searched",
+        )
+      })
+
+      test("passes a cited line or range inside the file", () => {
+        const docPath = writeRepoDoc(
+          "See `src/real-file.ts:1` and `src/real-file.ts:1-1`.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+        expect(result.stdout).not.toContain("FLAG")
+      })
+
+      test("flags a cited line past the end of the file", () => {
+        const docPath = writeRepoDoc("The export is at `src/real-file.ts:500`.\n")
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG line `src/real-file.ts:500`")
+        expect(result.stdout).toContain("has 1 line")
+      })
+
+      test("flags a cited range whose end is past the end of the file", () => {
+        const docPath = writeRepoDoc(
+          "The export is `src/real-file.ts` at `src/real-file.ts:1-9`.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG line `src/real-file.ts:1-9`")
+      })
+
+      test("checks an absolute citation that points inside the repo", () => {
+        const docPath = writeRepoDoc(
+          "The fix lives in `" + path.join(repo, "src/real-file.ts") + "`.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+        expect(result.stdout).not.toContain("checked 0 paths")
+      })
+
+      test("flags a BROKEN absolute citation instead of silently passing", () => {
+        const docPath = writeRepoDoc(
+          "The handler is `" +
+            path.join(repo, "src/does-not-exist.ts") +
+            "`.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG path")
+      })
+
+      test("still ignores a URL route that starts with a slash", () => {
+        const docPath = writeRepoDoc(
+          "The probe calls `/api/v1/users/me` with a bearer token.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+        expect(result.stdout).not.toContain("FLAG")
+      })
+
+      test("checks an in-repo absolute citation whose relative form starts with ..", () => {
+        const hiddenDir = path.join(repo, "..hidden")
+        mkdirSync(hiddenDir, { recursive: true })
+        writeFileSync(path.join(hiddenDir, "file.ts"), "export const y = 2\n")
+        const docPath = writeRepoDoc(
+          "The odd path is `" + path.join(hiddenDir, "file.ts") + "`.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+        expect(result.stdout).not.toContain("checked 0 paths")
+      })
+
+      test("flags a missing in-repo absolute citation whose relative form starts with ..", () => {
+        const docPath = writeRepoDoc(
+          "The odd path is `" +
+            path.join(repo, "..hidden", "missing.ts") +
+            "`.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG path")
+      })
+
+      test("checks an absolute citation of a root-level file", () => {
+        writeFileSync(path.join(repo, "root-cited.ts"), "export const r = 1\n")
+        const docPath = writeRepoDoc(
+          "The root helper is `" + path.join(repo, "root-cited.ts") + "`.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+        expect(result.stdout).not.toContain("checked 0 paths")
+      })
+
+      test("flags a missing root-level absolute citation", () => {
+        const docPath = writeRepoDoc(
+          "The root helper is `" + path.join(repo, "missing-root.ts") + "`.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG path")
+        expect(result.stdout).not.toContain("checked 0 paths")
+      })
+
+      test("slash-normalizes a rewritten Windows relative path", () => {
+        const driver = String.raw`
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("v", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+real_relpath = os.path.relpath
+os.path.relpath = lambda *a, **k: "src\\real-file.ts"
+try:
+    got = mod.strip_repo_prefix("/repo/src/real-file.ts", "/repo")
+finally:
+    os.path.relpath = real_relpath
+print(got)
+raise SystemExit(0 if got == "src/real-file.ts" else 1)
+`
+        const result = spawnSync(
+          "python3",
+          ["-c", driver, scriptPath(skillDir)],
+          { encoding: "utf8" },
+        )
+        expect(result.status, result.stderr).toBe(0)
+        expect(result.stdout.trim()).toBe("src/real-file.ts")
       })
 
       test("classifies a path that only exists upstream as stale-checkout", () => {
@@ -231,6 +371,190 @@ describe("validate-doc-claims script", () => {
         expect(result.code).toBe(0)
       })
 
+      test("does not treat hex identifiers cited as something else as SHAs", () => {
+        const docPath = writeRepoDoc(
+          "The transcript names its sessions:\n\n" +
+            "```\n" +
+            "session 7e6861b4:  Write -> /tmp/attribute.sh\n" +
+            "session dc828513:  Write -> docs/x.md\n" +
+            "```\n\n" +
+            "The content hash was b3d4f5a6c7 and the blob is 9f2c1a8e40.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+        expect(result.stdout).toContain("0 SHAs")
+      })
+
+      test("notes a SHA in a git command rather than asserting a commit", () => {
+        // `git` precedes every object kind equally, so it ranks the item into
+        // the note tier instead of deciding it. The point of the tier is that
+        // a cue the vocabulary misses is still surfaced.
+        const docPath = writeRepoDoc(
+          "Reproduce it with:\n\n" +
+            "```bash\n" +
+            "git show 0123456789abcdef0123\n" +
+            "```\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+        expect(result.stdout).toContain("NOTE sha 0123456789abcdef0123")
+        expect(result.stdout).toContain("cannot tell")
+      })
+
+      test("flags a fabricated SHA cited by a landed-in phrase", () => {
+        const docPath = writeRepoDoc(
+          "The rename landed in 0123456789abcdef0123 last week.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG sha 0123456789abcdef0123")
+      })
+
+      test("classifies a resolvable SHA even with no commit-citation context", () => {
+        const sha = mixedShaPrefix(localOnlySha)
+        const docPath = writeRepoDoc(`The tree at ${sha} shows it.\n`)
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("local-only commit")
+      })
+
+      test("flags a fabricated SHA cited as committed", () => {
+        const docPath = writeRepoDoc(
+          "The fix was committed as 0123456789abcdef0123.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG sha 0123456789abcdef0123")
+      })
+
+      test("flags a fabricated SHA cited in the repo@sha pin form", () => {
+        const docPath = writeRepoDoc(
+          "Ported from acme/widgets@0123456789abcdef0123 upstream.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG sha 0123456789abcdef0123")
+      })
+
+      test("flags a fabricated SHA an attribution phrase points at", () => {
+        const docPath = writeRepoDoc(
+          "The regression was resolved by 0123456789abcdef0123.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG sha 0123456789abcdef0123")
+      })
+
+      test("reads a commit operation through its command options", () => {
+        // Options are not part of the citation phrase: without dropping them,
+        // `--no-edit -n` would push `revert` out of the window.
+        const docPath = writeRepoDoc(
+          "Undo it:\n\n" +
+            "```bash\n" +
+            "git revert --no-edit -n 0123456789abcdef0123\n" +
+            "```\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG sha 0123456789abcdef0123")
+      })
+
+      test("does not treat a hash named as some other git object as a commit", () => {
+        const docPath = writeRepoDoc(
+          "The blob's sha is 9f2c1a8e40 and the tree sha is b3d4f5a6c7.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+      })
+
+      test("recognizes a repo pin wrapped in markdown punctuation", () => {
+        const docPath = writeRepoDoc(
+          "Ported from `acme/widgets@0123456789abcdef0123` upstream.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG sha 0123456789abcdef0123")
+      })
+
+      test("notes rather than flags a hash the cue vocabulary cannot place", () => {
+        // The three-word window drops the noun here, and a generic `git` no
+        // longer decides. Both land in the note tier: surfaced, not asserted.
+        const docPath = writeRepoDoc(
+          "The commit that introduced the regression is 0123456789abcdef0123.\n" +
+            "The Git blob b3d4f5a6c7 stores the fixture.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+        expect(result.stdout).toContain("NOTE sha 0123456789abcdef0123")
+        expect(result.stdout).toContain("NOTE sha b3d4f5a6c7")
+      })
+
+      test("upgrades a noted SHA when a later occurrence cites it", () => {
+        const docPath = writeRepoDoc(
+          "```\n" +
+            "session 0123456789abcdef0123: Write -> /tmp/a.sh\n" +
+            "```\n\n" +
+            "It landed in 0123456789abcdef0123 last week.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG sha 0123456789abcdef0123")
+        expect(result.stdout).not.toContain("NOTE sha 0123456789abcdef0123")
+      })
+
+      test("does not treat every at-sign token as a commit pin", () => {
+        const docPath = writeRepoDoc(
+          "The account is user@abcdef12 in the directory.\n" +
+            "The image tag is release@b3d4f5a6c7 upstream.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+      })
+
+      test("does not treat a non-commit attribution as a citation", () => {
+        const docPath = writeRepoDoc(
+          "The content digest is recorded at b3d4f5a6c7 in the manifest.\n" +
+            "The session identifier was issued with dc828513 by the harness.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+      })
+
+      test("does not read a commit cue out of a hash named for its algorithm", () => {
+        const docPath = writeRepoDoc(
+          "The content hash SHA256 is b3d4f5a6c7 in the manifest.\n" +
+            "The blob's sha1 is 9f2c1a8e40 per the index.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+      })
+
+      test("ignores a commit cue further back than the citation window", () => {
+        const docPath = writeRepoDoc(
+          "The git history shows session 7e6861b4 in the transcript.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+      })
+
+      test("reports the line of the occurrence that carries the citation", () => {
+        const docPath = writeRepoDoc(
+          "A transcript naming sessions:\n\n" +
+            "```\n" +
+            "session 0123456789abcdef0123: Write -> /tmp/a.sh\n" +
+            "```\n\n" +
+            "It landed in 0123456789abcdef0123 last week.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        const flag = result.stdout
+          .split("\n")
+          .find((line) => line.startsWith("FLAG sha"))
+        // line 13 is the transcript occurrence, 16 the cited one
+        expect(flag).toContain("(line 16)")
+        expect(flag).not.toContain("(line 13)")
+      })
+
       test("flags dangling learning-number scaffold", () => {
         const docPath = writeRepoDoc(
           "This complements Learnings 3, 4, 5 from the same batch.\n",
@@ -247,6 +571,83 @@ describe("validate-doc-claims script", () => {
         expect(result.code).toBe(1)
         expect(result.stdout).toContain("FLAG scaffold")
         expect(result.stdout).toContain("{{DOC:3}}")
+      })
+
+      test("does not flag {{...}} inside an inline code span", () => {
+        const docPath = writeRepoDoc(
+          "The ruleset names `{{IP_RELEASER_APP_ID}}` as a bypass actor.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+        expect(result.stdout).not.toContain("FLAG scaffold")
+      })
+
+      test("does not flag {{...}} inside a fenced code block", () => {
+        const docPath = writeRepoDoc(
+          "Example ruleset actor:\n\n" +
+            "```json\n" +
+            '{ "bypass_actors": [{ "actor_id": "{{IP_RELEASER_APP_ID}}" }] }\n' +
+            "```\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+        expect(result.stdout).not.toContain("FLAG scaffold")
+      })
+
+      test("still flags a bare {{...}} scaffold leaked into prose", () => {
+        const docPath = writeRepoDoc(
+          "Save the output under {{run_dir}} before continuing.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("FLAG scaffold")
+        expect(result.stdout).toContain("{{run_dir}}")
+      })
+
+      test("keeps a nested shorter fence inside a longer one masked", () => {
+        // A 4-backtick fence that demonstrates an inner 3-backtick block: the
+        // inner ``` must not close the outer fence (CommonMark length rule),
+        // so the {{...}} it wraps stays masked.
+        const docPath = writeRepoDoc(
+          "````markdown\n" +
+            "```\n" +
+            "{{NESTED_PLACEHOLDER}}\n" +
+            "```\n" +
+            "````\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+        expect(result.stdout).not.toContain("FLAG scaffold")
+      })
+
+      test("keeps a same-length info-string fence line as block content", () => {
+        // A bare ``` block whose content demonstrates a ```json opener: the
+        // inner ```json has trailing text, so CommonMark does not treat it as
+        // a closing fence — the {{...}} after it stays masked.
+        const docPath = writeRepoDoc(
+          "```\n" +
+            "```json\n" +
+            '{ "actor_id": "{{PLACEHOLDER_APP_ID}}" }\n' +
+            "```\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(0)
+        expect(result.stdout).not.toContain("FLAG scaffold")
+      })
+
+      test("flags prose {{...}} after a closing fence, not the fenced content", () => {
+        // Pins the fence toggle-off transition: content resumes prose masking
+        // once the block closes.
+        const docPath = writeRepoDoc(
+          "```json\n" +
+            '{ "actor_id": "{{IP_RELEASER_APP_ID}}" }\n' +
+            "```\n\n" +
+            "Then save under {{run_dir}} before continuing.\n",
+        )
+        const result = runValidator(skillDir, docPath)
+        expect(result.code).toBe(1)
+        expect(result.stdout).toContain("{{run_dir}}")
+        expect(result.stdout).not.toContain("{{IP_RELEASER_APP_ID}}")
       })
 
       test("resolves a `../` code-formatted link label from the doc's location", () => {
@@ -310,6 +711,19 @@ describe("validate-doc-claims script", () => {
         expect(result.stdout).toContain("FLAG link (./gone.md)")
       })
 
+      test("reads a UTF-8 doc under a non-UTF-8 locale", () => {
+        const docPath = writeRepoDoc(
+          "The “report” leaf reads `src/real-file.ts`.\n",
+        )
+        // The script's INFO lines carry em dashes; keep stdout UTF-8 so only open() sees the C locale.
+        const result = runValidator(skillDir, docPath, {
+          ...NON_UTF8_LOCALE,
+          PYTHONIOENCODING: "utf-8",
+        })
+        expect(result.stderr).toBe("")
+        expect(result.code).toBe(0)
+      })
+
       test("exits 2 (usage error) on missing file", () => {
         const result = runValidator(
           skillDir,
@@ -328,11 +742,4 @@ describe("validate-doc-claims script", () => {
       })
     })
   }
-
-  test("script content is identical across skill copies (per AGENTS.md duplication rule)", () => {
-    const [a, b] = SKILL_DIRS
-    const aContent = readFileSync(scriptPath(a), "utf8")
-    const bContent = readFileSync(scriptPath(b), "utf8")
-    expect(aContent).toBe(bContent)
-  })
 })

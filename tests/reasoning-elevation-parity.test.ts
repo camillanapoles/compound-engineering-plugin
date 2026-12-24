@@ -26,15 +26,57 @@ describe("reasoning-elevation engine parity", () => {
     }
   })
 
-  // The always-loaded SKILL.md must carry NO token that names the elevated model,
-  // in any casing — not the model name, not the gated reference's old model-named
-  // filename, not a config key that contains it. The silent no-op on non-Claude
-  // harnesses depends on the model-bearing engine living only in the Claude-gated
-  // reference; the stub names a model-neutral reference file and no model or key.
-  // A blanket "fable" token check (rather than a couple of exact substrings) is
-  // what makes this guarantee real: a filename or config-key mention would leak
-  // into non-Claude context and this catches it.
-  test("no consumer SKILL.md mentions the elevated model by any token", async () => {
+  test("keeps host network permission scoped to start and preserves inline fallback when it is denied", async () => {
+    const src = await readFile(path.join(PLUGIN_ROOT, CONSUMER_SKILLS[0], ELEVATION_ASSET), "utf8")
+    const compact = src.replace(/\s+/g, " ")
+    expect(compact).toContain("CODEX_SANDBOX_NETWORK_DISABLED")
+    expect(compact).toContain("unsetting it does not change the sandbox policy")
+    expect(compact).toContain('"sandbox_permissions": "require_escalated"')
+    expect(compact).toContain("detached worker inherits that launch context for its lifetime")
+    expect(compact).toContain("If the grant is denied or unavailable, do not execute `start`")
+    expect(compact).toContain("run the step inline on the session model")
+    expect(compact).toContain("After `start` returns a job id")
+    expect(compact).toContain("keep `status`, `wait`, `result`, and `reap` sandboxed")
+  })
+
+  test("defers authentication proof to the provider-capable dispatch context", async () => {
+    const src = await readFile(path.join(PLUGIN_ROOT, CONSUMER_SKILLS[0], ELEVATION_ASSET), "utf8")
+
+    expect(src).not.toContain("claude auth status")
+    expect(src).not.toContain("`claude` not authenticated")
+    expect(src).toContain("the detached worker's provider-capable call is authoritative")
+    expect(src).toContain("an authentication failure there follows Recovery")
+    expect(src).toContain("Once provider-capable dispatch is established")
+    expect(src).toContain("login or credential-refresh remediation")
+  })
+
+  test("resolves model intent at the dispatch boundary instead of freezing Phase 0 state", async () => {
+    const src = await readFile(path.join(PLUGIN_ROOT, CONSUMER_SKILLS[0], ELEVATION_ASSET), "utf8")
+    const plan = await readFile(path.join(PLUGIN_ROOT, "ce-plan", "SKILL.md"), "utf8")
+    const approaches = await readFile(
+      path.join(PLUGIN_ROOT, "ce-brainstorm", "references", "approaches.md"),
+      "utf8",
+    )
+
+    expect(src).toContain("immediately before adapter selection")
+    expect(src).toContain("Latest explicit user intent")
+    expect(src).toContain("latest explicit live user intent, then caller carrier, then config")
+    expect(src).toContain("resolution is caller-carrier-then-config")
+    expect(src).not.toContain("MODEL_ELEVATION")
+    expect(plan).toContain("resolve the choice at this boundary")
+    expect(plan).toContain("Do not author until activation resolution has completed")
+    expect(approaches).toContain("resolve the choice at this boundary")
+    expect(approaches).toContain("Do not generate approaches until activation resolution has completed")
+  })
+
+  // Narrow guard: the legacy "fable" token must not return to an always-loaded
+  // SKILL.md. Model choice now arrives from config or the prompt at runtime, so a
+  // hardcoded model name in a SKILL.md hook is a regression — the engine and its
+  // model examples live in the reference, not the always-loaded body. This is NOT
+  // a general model-agnosticism proof: a single-token search cannot verify that,
+  // and "fable" is a substring of the ordinary word "diffable" — so this checks
+  // exactly that these hooks did not reintroduce the retired model name.
+  test("no consumer SKILL.md reintroduces the retired model name", async () => {
     for (const skill of CONSUMER_SKILLS) {
       const skillMd = await readFile(path.join(PLUGIN_ROOT, skill, "SKILL.md"), "utf8")
       expect(skillMd.toLowerCase()).not.toContain("fable")

@@ -20,25 +20,46 @@ const IDEATION_SECTIONS_BODY = readFileSync(
   path.join(SKILL_DIR, "references/ideation-sections.md"),
   "utf8",
 )
+const OUTPUT_MODE_BODY = readFileSync(
+  path.join(SKILL_DIR, "references/output-mode.md"),
+  "utf8",
+)
 
 // ce-ideate gains the same exclusive output-mode machinery as ce-plan and
 // ce-brainstorm, but with the default INVERTED to `html` (config key
 // `ideate_output`). Ideation docs are read mainly by humans choosing a
-// direction, so a rich self-contained HTML file is the default. Two
-// structural differences from the plan/brainstorm tests: (1) the deliverable
+// direction, so a rich self-contained HTML file is the default. One
+// structural difference from the plan/brainstorm tests: the deliverable
 // is auto-written at Phase 4 (after generation), so the rendering ref is
 // loaded at write time and the "points at sections + rendering ref" pointer
-// lives in post-ideation-workflow.md §4.1, not SKILL.md Phase 0.0; (2) Proof
-// is markdown-only, so the menu's share/iterate slot is format-keyed to
-// "Open in browser" under html.
+// lives in post-ideation-workflow.md §4.1, not SKILL.md Phase 0.0.
+// The 8KB restructure moved the format-resolution procedure into
+// references/output-mode.md, a required read named in Phase 0. These
+// assertions follow the procedure there; what SKILL.md still owns is the
+// always-loaded layer -- exclusivity, the precedence order, the pipeline
+// override, and the pointer -- pinned separately below.
 function phase00Region(): string {
-  const start = SKILL_BODY.indexOf("#### 0.0")
-  expect(start, "ce-ideate SKILL.md is missing the Phase 0.0 Output Mode section.").toBeGreaterThan(-1)
-  const end = SKILL_BODY.indexOf("#### 0.1", start)
-  return SKILL_BODY.slice(start, end > start ? end : start + 4500)
+  const start = OUTPUT_MODE_BODY.indexOf("#### 0.0")
+  expect(
+    start,
+    "references/output-mode.md is missing the Phase 0.0 Output Mode section.",
+  ).toBeGreaterThan(-1)
+  const end = OUTPUT_MODE_BODY.indexOf("#### 0.1", start)
+  return OUTPUT_MODE_BODY.slice(start, end > start ? end : start + 4500)
 }
 
 describe("ce-ideate output mode (html default)", () => {
+  test("SKILL.md keeps exclusivity and precedence in the window, with no pipeline override", () => {
+    // These decide the write before any reference is opened, so they stay in
+    // the always-loaded body even though the procedure moved.
+    expect(/exclusive/i.test(SKILL_BODY)).toBe(true)
+    expect(/never both/i.test(SKILL_BODY)).toBe(true)
+    // Decision 2026-09-10: no pipeline override. Format comes only from the prompt, a user preference, config, or the default; a headless run resolves it the same way. Pin the absence.
+    expect(/forces? `?md`?/i.test(SKILL_BODY)).toBe(false)
+    expect(/references\/output-mode\.md/.test(SKILL_BODY)).toBe(true)
+    expect(/ideate_output/.test(SKILL_BODY)).toBe(true)
+  })
+
   test("argument-hint advertises output:md (the override of the html default)", () => {
     const frontmatterMatch = SKILL_BODY.match(/^---\n([\s\S]*?)\n---/)
     expect(frontmatterMatch).not.toBeNull()
@@ -65,10 +86,7 @@ describe("ce-ideate output mode (html default)", () => {
       /ideate_output/.test(region),
       "Phase 0.0 must name the `ideate_output` config key (the ce-ideate parallel to plan_output / brainstorm_output).",
     ).toBe(true)
-    expect(
-      /pipeline|disable-model-invocation/i.test(region),
-      "Phase 0.0 must describe the pipeline-mode override that forces markdown.",
-    ).toBe(true)
+    expect(/\*\*Pipeline override\.\*\*|forces? `?(OUTPUT_FORMAT=)?md`? regardless/i.test(region)).toBe(false)
     expect(
       /literal[\s-]prefix|literal prefix/i.test(region),
       "Phase 0.0 must state the literal-prefix token-parsing convention.",
@@ -94,6 +112,10 @@ describe("ce-ideate output mode (html default)", () => {
     expect(
       /# ideate_output: md|commented example|shipped config template/i.test(region),
       "Phase 0.0 must cite the shipped template's commented `# ideate_output:` example so the rationale survives future edits.",
+    ).toBe(true)
+    expect(
+      /ordinary-key|next layer|config\.local\.yaml then `config\.yaml`/i.test(region),
+      "Phase 0.0 config step must cascade local then tracked before the skill default.",
     ).toBe(true)
   })
 
@@ -133,8 +155,8 @@ describe("ce-ideate output mode (html default)", () => {
   })
 
   test("resume handles both .md and .html and preserves the existing format", () => {
-    const resumeStart = SKILL_BODY.indexOf("#### 0.1")
-    const resumeRegion = SKILL_BODY.slice(resumeStart, resumeStart + 2500)
+    const resumeStart = OUTPUT_MODE_BODY.indexOf("#### 0.1")
+    const resumeRegion = OUTPUT_MODE_BODY.slice(resumeStart, resumeStart + 2500)
     expect(
       /\*\.html|`\*\.html`|\.html/i.test(resumeRegion),
       "Phase 0.1 resume must look for `.html` ideation docs in addition to `.md`.",
@@ -183,44 +205,18 @@ describe("ce-ideate output mode (html default)", () => {
     ).toBe(true)
   })
 
-  test("persistence menu is format-keyed (Open in browser for html, Proof for md)", () => {
-    expect(
-      /Open in browser/i.test(POST_IDEATION_BODY),
-      "post-ideation-workflow.md must offer 'Open in browser' for html mode.",
-    ).toBe(true)
-    expect(
-      /Publish to Proof/i.test(POST_IDEATION_BODY),
-      "post-ideation-workflow.md must offer the Proof path for markdown mode.",
-    ).toBe(true)
-    expect(
-      /format-keyed|OUTPUT_FORMAT=html|OUTPUT_FORMAT=md/i.test(POST_IDEATION_BODY),
-      "post-ideation-workflow.md must state the format-keyed selection for the share/iterate slot.",
-    ).toBe(true)
-    expect(
-      /markdown only|markdown-only|cannot ingest HTML/i.test(POST_IDEATION_BODY),
-      "post-ideation-workflow.md must note Proof is markdown-only.",
-    ).toBe(true)
+  test("open-or-share slot falls back to the local HTML file", () => {
+    for (const [label, body] of [["post-ideation-workflow.md", POST_IDEATION_BODY], ["universal-ideation.md", UNIVERSAL_BODY]]) {
+      expect(body, label).toContain("**Open in browser**")
+    }
   })
 
-  test("universal (non-software) wrap-up menu is also format-keyed", () => {
-    expect(
-      /Open in browser/i.test(UNIVERSAL_BODY) && /OUTPUT_FORMAT/i.test(UNIVERSAL_BODY),
-      "universal-ideation.md wrap-up menu must be format-keyed (local HTML file by default, Proof only under md).",
-    ).toBe(true)
-  })
-
-  test("section contract and rendering refs exist at parallel paths", () => {
+  test("section contract names its sections and carries no status field", () => {
     expect(/Ranked Ideas/i.test(IDEATION_SECTIONS_BODY)).toBe(true)
     expect(/Rejection Summary/i.test(IDEATION_SECTIONS_BODY)).toBe(true)
     // Ideation docs intentionally carry NO status field (no doc-level lifecycle,
     // no per-idea "explored" marker) — mutable workflow state doesn't belong in
     // a point-in-time discovery artifact. Lock that decision in.
     expect(/no status field/i.test(IDEATION_SECTIONS_BODY)).toBe(true)
-
-    // The rendering refs' content parity is owned by compound-support-files.test.ts
-    // (byte-identical to ce-plan) and their invariants by html-output-invariants.test.ts;
-    // here we only confirm ce-ideate ships both copies.
-    expect(readFileSync(path.join(SKILL_DIR, "references/html-rendering.md"), "utf8").length).toBeGreaterThan(0)
-    expect(readFileSync(path.join(SKILL_DIR, "references/markdown-rendering.md"), "utf8").length).toBeGreaterThan(0)
   })
 })

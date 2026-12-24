@@ -1,7 +1,15 @@
-import { readdirSync, readFileSync, statSync, type Dirent } from "fs"
+import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from "fs"
 import path from "path"
 import { describe, expect, test } from "bun:test"
+import { load } from "js-yaml"
 import { parseFrontmatter } from "../src/utils/frontmatter"
+
+const ROOT_AGENTS = readFileSync(path.join(process.cwd(), "AGENTS.md"), "utf8")
+const PORTABLE_AUTHORING_GUIDE = readFileSync(
+  path.join(process.cwd(), "docs/solutions/skill-design/portable-agent-skill-authoring.md"),
+  "utf8",
+)
+const ROOT_README = readFileSync(path.join(process.cwd(), "README.md"), "utf8")
 
 /**
  * Convention-enforcement tests for skill content, encoding the repo-root
@@ -94,10 +102,17 @@ import { parseFrontmatter } from "../src/utils/frontmatter"
  *    byte cap on skill bodies. The line guidance is advice, not a constraint —
  *    several skills in this plugin are large by design, and gating guidance
  *    would tax every deliberately-large skill with exemption-list ceremony.
- *    The "8KB Codex body cap" that circulates in ecosystem lint tooling turned
- *    out to be folklore: Codex's real limit is an ~8,000-character budget on
- *    the injected skills metadata LIST, while full SKILL.md bodies are read
- *    from disk on demand (see the note in tests/real-plugin-conversion.test.ts).
+ *    The "8KB Codex body cap" that circulates in ecosystem lint tooling is
+ *    not a universal body cap, and it is not from the Agent Plugins spec,
+ *    which imposes no size limit of any kind. On the legacy (schema-less)
+ *    path Codex reads full SKILL.md bodies from disk on demand and only
+ *    budgets the injected skills metadata LIST (see
+ *    tests/real-plugin-conversion.test.ts). It IS a real 8000-byte body
+ *    truncation on the Agent Plugins path (Codex >= 0.147), which is why
+ *    tests/codex-skill-prompt-budget.test.ts ratchets every skill under it as
+ *    a standing goal -- that test owns the size gate, not this one, and its
+ *    header carries the full provenance including Claude Code's separate
+ *    5,000-token auto-compaction bound.
  *
  * 4. PLATFORM-VARIABLE FALLBACK (AGENTS.md "Platform-Specific Variables in
  *    Skills"): skill markdown using harness variables (${CLAUDE_*},
@@ -129,6 +144,32 @@ const REPO_ROOT = process.cwd()
 const SKILLS_ROOT = path.join(REPO_ROOT, "skills")
 const AGENTS_MD_REF = `AGENTS.md (repo root)`
 
+describe("user-facing skill invocation authoring contract", () => {
+  test("authoring guidance separates semantic routing from host-rendered user copy", () => {
+    for (const text of [ROOT_AGENTS, PORTABLE_AUTHORING_GUIDE]) {
+      expect(text).toContain("$skill-name")
+      expect(text).toContain("/skill-name")
+      expect(text).toMatch(/agent-to-agent|skill-to-skill/i)
+      expect(text).toMatch(/format formal skill names as inline code/i)
+      expect(text).toContain("`ce-plan`")
+      expect(text).toMatch(/in prose, render only the invocation as inline code[^\n]*fenced block/i)
+      expect(text).toMatch(/active host|active harness/i)
+      expect(text).toMatch(/default to `\/skill-name`[\s\S]{0,160}Codex[\s\S]{0,160}dollar-prefixed/i)
+      expect(text).toContain("`/skill:ce-polish`")
+      expect(text).toMatch(/oh-my-pi \(`omp`\)[^\n]*\/skill:<name>`[^\n]*disable-model-invocation/i)
+      expect(text).toMatch(/\/goal[\s\S]{0,180}(built-in|exception)|built-in[\s\S]{0,180}\/goal/i)
+      expect(text).toMatch(/smallest section[\s\S]{0,180}do not repeat[\s\S]{0,180}separately loaded reference/i)
+    }
+  })
+
+  test("README distinguishes model-routed copy from deterministic OMP invocation", () => {
+    expect(ROOT_README).toMatch(/README uses `\/skill-name`[\s\S]{0,180}Codex[\s\S]{0,120}`\$skill-name`/i)
+    expect(ROOT_README).toContain("`$ce-plan` and `$lfg`")
+    expect(ROOT_README).toMatch(/oh-my-pi \(omp\)[^\n]*`\/skill:<name>`[^\n]*(?:manual-only|deterministic)/i)
+    expect(ROOT_README).toMatch(/\/goal[\s\S]{0,80}Codex built-in/i)
+  })
+})
+
 // ---------------------------------------------------------------------------
 // Exemptions. Shrinking these lists is welcome; growing them requires written
 // justification in the entry comment — they must not become silent junk
@@ -143,16 +184,33 @@ const DESCRIPTION_CHAR_BUDGET = 1024
 const NAME_CHAR_BUDGET = 64
 
 const EXPECTED_USER_INVOKED_SKILLS = new Set([
+  // ce-help: recommends a command and stops. Firing it unasked on a question like
+  // "what next?" would halt work in progress, and a miss costs little because the
+  // agent can still answer from skill descriptions. No skill or pipeline calls it.
+  "ce-help",
   "ce-dogfood",
   "ce-polish",
   "ce-product-pulse",
   "ce-promote",
-  "ce-setup",
-  "ce-sweep",
+  // ce-retune: a measurement-first corpus retune that refuses to run without a
+  // benchmark harness and spends many paid runs. No skill or pipeline dispatches
+  // it, and model-routing it would let a cheaper request escalate into an
+  // expensive measurement program, so it stays user-invoked.
+  "ce-retune",
   "ce-test-xcode",
+  // wtf: answers a user who says they did not follow something. No skill or
+  // pipeline calls it, and model-routing it would re-explain replies unasked.
+  "wtf",
 ])
 
 const REQUIRED_MODEL_INVOKED_CALLEES = new Set([
+  // afg delegates to ce-babysit-pr, ce-bakeoff, ce-explain and ce-pov unattended.
+  "ce-babysit-pr",
+  "ce-bakeoff",
+  "ce-explain",
+  "ce-pov",
+  // afg runs a configured sweep before choosing reported bugs.
+  "ce-sweep",
   "ce-brainstorm",
   "ce-code-review",
   "ce-commit",
@@ -162,11 +220,15 @@ const REQUIRED_MODEL_INVOKED_CALLEES = new Set([
   "ce-debug",
   "ce-doc-review",
   "ce-ideate",
+  "ce-noslop",
   "ce-optimize",
   "ce-plan",
   "ce-proof",
+  "ce-prototype",
   "ce-resolve-pr-feedback",
   "ce-riffrec-feedback-analysis",
+  // ce-setup: ce-compound hands standards work to it.
+  "ce-setup",
   "ce-simplify-code",
   "ce-strategy",
   "ce-test-browser",
@@ -196,6 +258,7 @@ function listSkillDirs(): SkillDir[] {
   for (const entry of skillEntries) {
     if (!entry.isDirectory()) continue
     const absPath = path.join(SKILLS_ROOT, entry.name)
+    if (!existsSync(path.join(absPath, "SKILL.md"))) continue
     out.push({ relPath: path.relative(REPO_ROOT, absPath), absPath })
   }
   return out
@@ -213,6 +276,32 @@ function listMarkdownFiles(dir: string): string[] {
   }
   return out
 }
+
+describe("removed shared skill-context workaround", () => {
+  test("does not return to the shipped skill corpus", () => {
+    const contextScripts = listSkillDirs()
+      .map((skill) => path.join(skill.absPath, "scripts", "context.mjs"))
+      .filter((candidate) => {
+        try {
+          return statSync(candidate).isFile()
+        } catch {
+          return false
+        }
+      })
+
+    const staleDirectiveMentions = listSkillDirs().flatMap((skill) =>
+      listMarkdownFiles(skill.absPath).flatMap((file) => {
+        const body = readFileSync(file, "utf8")
+        return ["SUBAGENT_AUTHORIZATION:", "CE_CONTEXT_END"]
+          .filter((token) => body.includes(token))
+          .map((token) => `${path.relative(REPO_ROOT, file)}: ${token}`)
+      }),
+    )
+
+    expect(contextScripts.map((file) => path.relative(REPO_ROOT, file))).toEqual([])
+    expect(staleDirectiveMentions).toEqual([])
+  })
+})
 
 // ---------------------------------------------------------------------------
 // Scanning helpers (pure; unit-tested at the bottom of this file)
@@ -292,10 +381,12 @@ const LOCAL_PATH_TOKEN = /^(references|scripts|assets)\/[A-Za-z0-9._/-]+$/
  * is placeholder-free, while a templated remainder (`.../scripts/<name>`)
  * still fails the token shape by construction.
  */
+function unquote(token: string): string {
+  return token.replace(/^["']/, "").replace(/["']$/, "")
+}
+
 function stripShellWrapping(token: string): string {
-  return token
-    .replace(/^["']/, "")
-    .replace(/["']$/, "")
+  return unquote(token)
     .replace(/^\$(?:\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}|[A-Za-z_][A-Za-z0-9_]*)\//, "")
 }
 
@@ -315,12 +406,18 @@ function localPathTokensIn(text: string): string[] {
  * caught even when mentioned only as an executable command.
  */
 function extractLocalPathCodeSpans(markdown: string): Located[] {
+  return codeSpansIn(markdown).flatMap(({ lineNumber, value }) =>
+    localPathTokensIn(value).map((token) => ({ lineNumber, value: token })),
+  )
+}
+
+/** Backtick code-span contents with their line numbers. */
+function codeSpansIn(markdown: string): Located[] {
   const out: Located[] = []
   const spanRegex = /`([^`\n]+)`/g
   let match: RegExpExecArray | null
   while ((match = spanRegex.exec(markdown)) !== null) {
-    const lineNumber = lineNumberAt(markdown, match.index)
-    for (const token of localPathTokensIn(match[1])) out.push({ lineNumber, value: token })
+    out.push({ lineNumber: lineNumberAt(markdown, match.index), value: match[1] })
   }
   return out
 }
@@ -363,6 +460,35 @@ function extractFencedLocalPathTokens(markdown: string): Located[] {
     }
   }
   return out
+}
+
+const BARE_SCRIPT_PATH = /^(?:\.\/)?scripts\/[A-Za-z0-9._/-]+$/
+const SCRIPT_INTERPRETER = /^(?:bash|sh|zsh|python3?|py|node|bun|ruby|perl|"?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"?)$/
+const SHELL_PREFIX_WORD = /^(?:then|do|else|exec|time|!|[A-Za-z_][A-Za-z0-9_]*=\S*)$/
+
+function bareScriptCallsIn(line: string, includeBareHead: boolean): string[] {
+  const out: string[] = []
+  for (const segment of line.replace(/`/g, " ").split(/;|&&|\|\||\||\$\(|\(/)) {
+    const words = segment.trim().split(/\s+/).filter(Boolean)
+    while (words.length && SHELL_PREFIX_WORD.test(words[0])) words.shift()
+    if (!words.length) continue
+    const head = unquote(words[0])
+    if (includeBareHead && BARE_SCRIPT_PATH.test(head)) out.push(head)
+    if (!SCRIPT_INTERPRETER.test(words[0])) continue
+    const target = words.slice(1).find((word) => !word.startsWith("-"))
+    if (target && BARE_SCRIPT_PATH.test(unquote(target))) out.push(unquote(target))
+  }
+  return out
+}
+
+// A bare `scripts/x` prose span is a Tier 2 pointer the agent resolves, so spans flag only interpreter calls.
+function findUnanchoredScriptCalls(markdown: string): Located[] {
+  const { prose, fencedLines } = partitionFencedCodeBlocks(markdown)
+  const calls = (spans: Located[], includeBareHead: boolean) =>
+    spans.flatMap(({ lineNumber, value }) =>
+      bareScriptCallsIn(value, includeBareHead).map((call) => ({ lineNumber, value: call })),
+    )
+  return [...calls(fencedLines, true), ...calls(codeSpansIn(prose), false)]
 }
 
 function isExternalLinkTarget(target: string): boolean {
@@ -607,6 +733,93 @@ function findPlatformVarViolations(markdown: string): PlatformVarOccurrence[] {
 
 const skillDirs = listSkillDirs()
 
+describe("portable skill capability wording", () => {
+  test("does not hardcode oh-my-pi tool names", () => {
+    const offenders: string[] = []
+    for (const skill of skillDirs) {
+      for (const filePath of listMarkdownFiles(skill.absPath)) {
+        const fileRel = path.relative(REPO_ROOT, filePath)
+        const lines = readFileSync(filePath, "utf8").split("\n")
+        for (const [index, line] of lines.entries()) {
+          if (/oh-my-pi[^\n]*`(?:ask|task)`|`(?:ask|task)`[^\n]*oh-my-pi/i.test(line)) {
+            offenders.push(`${fileRel}:${index + 1}`)
+          }
+        }
+      }
+    }
+
+    expect(
+      offenders,
+      "Skills should describe blocking-question and subagent capabilities without adding oh-my-pi-specific tool names.",
+    ).toEqual([])
+  })
+
+  // Issue #1522: Grok's native ask_user_question is already in the tool list,
+  // but a closed Claude/Codex/Antigravity/Pi catalog plus
+  // `ToolSearch select:AskUserQuestion` made agents test-fire user-facing
+  // question cards to "prove" the tool exists. Pin the defect signatures,
+  // not a fifth host name.
+  test("blocking-question instructions do not discover the tool by a closed host catalog or by executing a user-facing call", () => {
+    const closedCatalog =
+      /AskUserQuestion[\s\S]{0,280}request_user_input[\s\S]{0,200}ask_question[\s\S]{0,160}`ask_user`/
+    const claudeSelect = /select:AskUserQuestion/
+    // Bulk catalog→capability replacements that drop a parenthesized name
+    // leave `()` as a mid-sentence call fragment (`() with two options`,
+    // `(), fall back`). Pin the leftover, not a host name.
+    const leftoverEmptyCall = /tool name\.\s*\(\)|\(\)\s*(?:with two options|, fall back)/
+    const offenders: string[] = []
+    for (const skill of skillDirs) {
+      for (const filePath of listMarkdownFiles(skill.absPath)) {
+        const fileRel = path.relative(REPO_ROOT, filePath)
+        const content = readFileSync(filePath, "utf8")
+        if (claudeSelect.test(content)) {
+          offenders.push(
+            `${fileRel}: ToolSearch select:AskUserQuestion used as portable discovery`,
+          )
+        }
+        if (closedCatalog.test(content)) {
+          offenders.push(
+            `${fileRel}: closed AskUserQuestion/request_user_input/ask_question/ask_user catalog`,
+          )
+        }
+        if (leftoverEmptyCall.test(content)) {
+          offenders.push(
+            `${fileRel}: leftover empty () after catalog-name replacement`,
+          )
+        }
+      }
+    }
+
+    expect(
+      offenders,
+      "Ask via the host's blocking question tool already in the current tool list. Do not name a closed per-host catalog, and do not use Claude's ToolSearch select:AskUserQuestion as the discovery path (issue #1522).",
+    ).toEqual([])
+  })
+
+  test("adapter copies that fall back from a blocking question tool treat the current list as proof and forbid user-facing probes", () => {
+    const useAndFallback =
+      /blocking[- ]question[\s\S]{0,1200}Fall back to (?:a )?numbered|Fall back to (?:a )?numbered[\s\S]{0,1200}blocking[- ]question/i
+    const proof =
+      /already in the (?:current )?tool list|presence in the (?:current )?tool list is proof|never call a user-facing question tool to discover/i
+    const offenders: string[] = []
+    for (const skill of skillDirs) {
+      for (const filePath of listMarkdownFiles(skill.absPath)) {
+        const fileRel = path.relative(REPO_ROOT, filePath)
+        const content = readFileSync(filePath, "utf8")
+        if (!useAndFallback.test(content)) continue
+        if (!proof.test(content)) {
+          offenders.push(fileRel)
+        }
+      }
+    }
+
+    expect(
+      offenders,
+      "A blocking-question adapter must say the current tool list is proof and must forbid test-firing a user-facing question tool (issue #1522).",
+    ).toEqual([])
+  })
+})
+
 describe("skill self-containment (AGENTS.md 'File References in Skills')", () => {
   for (const skill of skillDirs) {
     test(`${skill.relPath} has no file references escaping the skill directory`, () => {
@@ -702,6 +915,31 @@ describe("skill frontmatter limits (Anthropic skill spec)", () => {
     ).toEqual([])
   })
 
+  // Codex ignores the frontmatter flag; its opt-out is the skill's own
+  // agents/openai.yaml. The two must agree, or a manual-only skill stays
+  // implicitly invocable on Codex, or a callee vanishes from Codex's catalog.
+  test("Codex implicit-invocation policy mirrors disable-model-invocation", () => {
+    const mismatched: string[] = []
+    for (const skill of skillDirs) {
+      const skillMdPath = path.join(skill.absPath, "SKILL.md")
+      const { data } = parseFrontmatter(readFileSync(skillMdPath, "utf8"), skillMdPath)
+      const userInvoked = data["disable-model-invocation"] === true
+
+      const policyPath = path.join(skill.absPath, "agents", "openai.yaml")
+      const manifest = existsSync(policyPath)
+        ? (load(readFileSync(policyPath, "utf8")) as { policy?: { allow_implicit_invocation?: unknown } } | null)
+        : null
+      const codexOptedOut = manifest?.policy?.allow_implicit_invocation === false
+
+      if (userInvoked !== codexOptedOut) mismatched.push(path.basename(skill.absPath))
+    }
+
+    expect(
+      mismatched,
+      `disable-model-invocation: true and agents/openai.yaml policy.allow_implicit_invocation: false must be set together:\n${mismatched.join("\n")}`,
+    ).toEqual([])
+  })
+
   for (const skill of skillDirs) {
     const skillMdPath = path.join(skill.absPath, "SKILL.md")
     const raw = readFileSync(skillMdPath, "utf8")
@@ -774,6 +1012,22 @@ describe("platform-variable fallback (AGENTS.md 'Platform-Specific Variables in 
       `PLATFORM_VAR_ACKNOWLEDGED entries must correspond to a current non-graceful use — remove stale entries from tests/skill-conventions.test.ts:\n${stale.join("\n")}`,
     ).toEqual([])
   })
+
+  for (const skill of skillDirs) {
+    test(`${skill.relPath} executed bundled scripts are anchored by SKILL_DIR`, () => {
+      const offenders: string[] = []
+      for (const filePath of listMarkdownFiles(skill.absPath)) {
+        const fileRel = path.relative(REPO_ROOT, filePath)
+        for (const { lineNumber, value } of findUnanchoredScriptCalls(readFileSync(filePath, "utf8"))) {
+          offenders.push(`  ${fileRel}:${lineNumber} — ${value}`)
+        }
+      }
+      expect(
+        offenders,
+        `A bundled script the shell executes must be anchored: the Bash tool runs in the user's project, not the skill directory, so a bare \`bash scripts/x.sh\` misses (#764/#811/#898/#943). Set \`SKILL_DIR="<absolute path of the directory containing the SKILL.md you just read>";\` and call \`bash "$SKILL_DIR/scripts/x.sh"\` — see ${AGENTS_MD_REF} "Platform-Specific Variables in Skills". A prose pointer such as \`scripts/x\` with no interpreter is fine.\nOffending calls:\n${offenders.join("\n")}`,
+      ).toEqual([])
+    })
+  }
 })
 
 // ---------------------------------------------------------------------------
@@ -894,6 +1148,45 @@ describe("extractAtIncludeTargets", () => {
     expect(extractAtIncludeTargets("@./references/<topic>.md")).toEqual([])
     expect(extractAtIncludeTargets("@message = Message.find(params[:id])")).toEqual([])
     expect(extractAtIncludeTargets("email user@scripts.example.com")).toEqual([])
+  })
+})
+
+describe("findUnanchoredScriptCalls", () => {
+  test("flags bare interpreter calls and bare command heads in fences", () => {
+    const sample = [
+      "```bash",
+      "bash scripts/check-health --version VERSION",
+      'python3 -I "scripts/extract.py" --out x.json',
+      "./scripts/clean-gone",
+      'OUT=$(scripts/get-pr-comments 12) && "$PY" scripts/run-log.py',
+      "```",
+    ].join("\n")
+    expect(findUnanchoredScriptCalls(sample)).toEqual([
+      { lineNumber: 2, value: "scripts/check-health" },
+      { lineNumber: 3, value: "scripts/extract.py" },
+      { lineNumber: 4, value: "./scripts/clean-gone" },
+      { lineNumber: 5, value: "scripts/get-pr-comments" },
+      { lineNumber: 5, value: "scripts/run-log.py" },
+    ])
+  })
+
+  test("flags interpreter calls in prose code spans", () => {
+    expect(findUnanchoredScriptCalls("Run `bash scripts/x.sh ARG` first.")).toEqual([
+      { lineNumber: 1, value: "scripts/x.sh" },
+    ])
+  })
+
+  test("passes anchored calls and prose pointers", () => {
+    const sample = [
+      'Run `scripts/get-pr-comments` or read [it](scripts/x.sh).',
+      "```bash",
+      'SKILL_DIR="<absolute path of the directory containing the SKILL.md you just read>";',
+      'bash "$SKILL_DIR/scripts/check-health" --version VERSION',
+      '"$PY" "$SKILL_DIR/scripts/pr-snapshot" mark',
+      "cat references/notes.md",
+      "```",
+    ].join("\n")
+    expect(findUnanchoredScriptCalls(sample)).toEqual([])
   })
 })
 
@@ -1224,5 +1517,128 @@ describe("findPlatformVarViolations", () => {
       '```',
     ].join("\n")
     expect(findPlatformVarViolations(sample).map((v) => v.variable)).toEqual(["CLAUDE_SKILL_DIR"])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Python interpreter resolution (#1247 / resolve-python-interpreter-not-python3.md)
+// ---------------------------------------------------------------------------
+
+/**
+ * Bare `python3 …` invocations that an agent would copy into Bash. On native
+ * Windows, `python3` is often the Microsoft Store stub — existence checks pass,
+ * execution fails. Skills must probe execution (`for c in python3 python py`)
+ * and invoke `"$PY"` instead. See
+ * docs/solutions/conventions/resolve-python-interpreter-not-python3.md.
+ */
+const BARE_PYTHON3_INVOCATION =
+  /(?:^|[\s;|&])python3\s+(?:"\$|"\$\{|'\$|-|\/|\.\.?\/|[A-Za-z_][\w./-]*\.(?:py|sh)\b|scripts\/)|xargs(?:\s+-\S+)*\s+python3\b/
+
+function listSkillMarkdownAndShellFiles(skillAbsPath: string): string[] {
+  const out: string[] = []
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(abs)
+        continue
+      }
+      if (entry.isFile() && (entry.name.endsWith(".md") || entry.name.endsWith(".sh"))) {
+        out.push(abs)
+      }
+    }
+  }
+  walk(skillAbsPath)
+  return out
+}
+
+function findBarePython3Invocations(content: string): number[] {
+  const lineNumbers: number[] = []
+  const lines = content.split("\n")
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    // The sanctioned probe names `python3` as a candidate — not an invocation.
+    if (line.includes("for c in python3 python py")) continue
+    // Shell comments are not agent-copied invocation blocks.
+    if (/^\s*#/.test(line)) continue
+    if (BARE_PYTHON3_INVOCATION.test(line)) lineNumbers.push(i + 1)
+  }
+  return lineNumbers
+}
+
+describe("python interpreter resolution (no bare python3 invocations)", () => {
+  for (const skill of skillDirs) {
+    test(`${skill.relPath} does not hardcode bare python3 to invoke bundled scripts`, () => {
+      const offenders: string[] = []
+      for (const filePath of listSkillMarkdownAndShellFiles(skill.absPath)) {
+        const fileRel = path.relative(REPO_ROOT, filePath)
+        const content = readFileSync(filePath, "utf8")
+        for (const lineNumber of findBarePython3Invocations(content)) {
+          offenders.push(`  ${fileRel}:${lineNumber}`)
+        }
+      }
+      expect(
+        offenders,
+        `Hardcoded python3 invocations break on native Windows (Microsoft Store stub). Resolve with an execution probe and invoke "$PY" — see docs/solutions/conventions/resolve-python-interpreter-not-python3.md and issue #1247.\nOffending lines:\n${offenders.join("\n")}`,
+      ).toEqual([])
+    })
+  }
+
+  test("findBarePython3Invocations flags bare calls and ignores the probe", () => {
+    expect(
+      findBarePython3Invocations(
+        'python3 "$SKILL_DIR/scripts/x.py"\nPY="$(for c in python3 python py; do …)"; "$PY" "$SKILL_DIR/scripts/x.py"\n',
+      ),
+    ).toEqual([1])
+    expect(findBarePython3Invocations('xargs -0 python3 "$SKILL_DIR/scripts/x.py"')).toEqual([1])
+    expect(findBarePython3Invocations("python3 scripts/foo.py")).toEqual([1])
+    expect(
+      findBarePython3Invocations(
+        'Never write inline scripts (`python3 -c`, `node -e`) to process issue data.',
+      ),
+    ).toEqual([])
+  })
+})
+
+describe("review coverage fallback wording (issue #1732)", () => {
+  const RECOVERY = path.join(
+    REPO_ROOT,
+    "skills/ce-code-review/references/cross-model-recovery.md",
+  )
+  const PINNED_WORDING = "adversarial lens: in-process fallback"
+
+  test("did-not-run fallback branch pins the exact in-process Coverage wording", () => {
+    const content = readFileSync(RECOVERY, "utf8")
+    const fullForm =
+      /adversarial lens: in-process fallback \(cross-model peer not run: [^)]+\)/.test(
+        content,
+      ) && content.includes("peer.outcome: in-process-fallback")
+    expect(
+      fullForm,
+      `cross-model-recovery.md must pin the exact Coverage wording \`${PINNED_WORDING} (cross-model peer not run: <reason>)\` so a complete review is never reported with ce-work's ship-gate skip phrase (issue #1732).`,
+    ).toBe(true)
+  })
+
+  test("ce-code-review Coverage guidance never uses the ship-gate skip phrase", () => {
+    const skill = skillDirs.find((s) => s.relPath === "skills/ce-code-review")
+    if (!skill) throw new Error("skills/ce-code-review not found")
+    const offenders: string[] = []
+    for (const filePath of listMarkdownFiles(skill.absPath)) {
+      const fileRel = path.relative(REPO_ROOT, filePath)
+      const lines = readFileSync(filePath, "utf8").split("\n")
+      for (const [index, line] of lines.entries()) {
+        // The one legitimate occurrence names the phrase to forbid it
+        // (cross-model-recovery.md's "Never write `harness-native fallback`"):
+        // strip exactly that clause so the rest of the line is still checked.
+        const checked = line.replace(/never write `harness-native fallback`/i, "")
+        if (/harness-native fallback/i.test(checked)) {
+          offenders.push(`${fileRel}:${index + 1}`)
+        }
+      }
+    }
+    expect(
+      offenders,
+      "`harness-native fallback` is ce-work's ship-gate signal for a review that ran without ce-code-review; ce-code-review Coverage guidance must not reuse it for the in-process fallback (issue #1732).",
+    ).toEqual([])
   })
 })

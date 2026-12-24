@@ -1,3 +1,4 @@
+import { existsSync } from "fs"
 import { mkdtemp, mkdir, writeFile } from "fs/promises"
 import os from "os"
 import path from "path"
@@ -27,7 +28,10 @@ async function makeFixtureRoot(): Promise<string> {
   await mkdir(path.join(root, ".codex-plugin"), { recursive: true })
   await mkdir(path.join(root, ".kimi-plugin"), { recursive: true })
   await mkdir(path.join(root, ".grok-plugin"), { recursive: true })
+  await mkdir(path.join(root, ".omp-plugin"), { recursive: true })
   await mkdir(path.join(root, ".devin-plugin"), { recursive: true })
+  await mkdir(path.join(root, ".antigravity-plugin"), { recursive: true })
+  await mkdir(path.join(root, "assets"), { recursive: true })
   await mkdir(path.join(root, ".agents", "plugins"), { recursive: true })
 
   await writeFile(
@@ -87,6 +91,22 @@ async function makeFixtureRoot(): Promise<string> {
         name: "compound-engineering",
         version: "2.42.0",
         description: "old",
+      },
+      null,
+      2,
+    ),
+  )
+  await writeFile(path.join(root, "assets", "logo.png"), "png")
+  await writeFile(
+    path.join(root, ".antigravity-plugin", "plugin.json"),
+    JSON.stringify(
+      {
+        $schema: "https://antigravity.google/schemas/v1/plugin.json",
+        name: "compound-engineering",
+        displayName: "Compound Engineering",
+        version: "2.42.0",
+        description: "old",
+        logo: "assets/logo.png",
       },
       null,
       2,
@@ -159,6 +179,25 @@ async function makeFixtureRoot(): Promise<string> {
     ),
   )
   await writeFile(
+    path.join(root, ".omp-plugin", "marketplace.json"),
+    JSON.stringify(
+      {
+        name: "compound-engineering-plugin",
+        owner: { name: "Kieran Klaassen and Trevin Chow" },
+        plugins: [
+          {
+            name: "compound-engineering",
+            version: "2.42.0",
+            description: "old",
+            source: "./",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  )
+  await writeFile(
     path.join(root, ".claude-plugin", "marketplace.json"),
     JSON.stringify(
       {
@@ -194,9 +233,108 @@ describe("release metadata", () => {
 
     expect(counts).toEqual({
       agents: 0,
-      skills: 31,
+      skills: 39,
       mcpServers: 0,
     })
+  })
+
+  // The root README carries skill *names* in its grouped overview while
+  // docs/guides/README.md owns the descriptions. That split only holds if the
+  // names and the stated count cannot drift, so both are pinned here rather
+  // than left to convention -- the three-way prose sync this replaced had
+  // already drifted before anyone noticed.
+  test("the README grouped overview names every skill, and only real skills", async () => {
+    const readme = await Bun.file(path.join(process.cwd(), "README.md")).text()
+    const section = readme.slice(
+      readme.indexOf("## Skills at a glance"),
+      readme.indexOf("**Learn more**"),
+    )
+    expect(section.length).toBeGreaterThan(0)
+
+    const { readdir } = await import("fs/promises")
+    const skillsRoot = path.join(process.cwd(), "skills")
+    const skills = (await readdir(skillsRoot, { withFileTypes: true }))
+      .filter((entry) =>
+        entry.isDirectory() && existsSync(path.join(skillsRoot, entry.name, "SKILL.md"))
+      )
+      .map((entry) => entry.name)
+      .sort()
+
+    const listed = [...section.matchAll(/`(ce-[a-z0-9-]+|lfg|afg|wtf)`/g)].map((match) => match[1])
+    const listedSet = new Set(listed)
+
+    expect(skills.filter((skill) => !listedSet.has(skill))).toEqual([])
+    expect([...listedSet].filter((name) => !skills.includes(name)).sort()).toEqual([])
+
+    // Exactly once, not merely present: a skill left in its old row during a
+    // move reads as correct in a set-membership check. Which group a skill
+    // belongs in stays an author judgment -- deriving that here would mean
+    // maintaining a second canonical inventory, which is what this PR removed.
+    const duplicated = [...listedSet].filter(
+      (name) => listed.filter((entry) => entry === name).length > 1,
+    ).sort()
+    expect(duplicated).toEqual([])
+  })
+
+  test("the ce-help skill map names every skill once and marks manual skills", async () => {
+    const map = await Bun.file(
+      path.join(process.cwd(), "skills/ce-help/references/skill-map.md"),
+    ).text()
+    const table = map.slice(map.indexOf("## Skills"), map.indexOf("## Skills that sound alike"))
+    expect(table.length).toBeGreaterThan(0)
+
+    const { readdir } = await import("fs/promises")
+    const skillsRoot = path.join(process.cwd(), "skills")
+    const skills = (await readdir(skillsRoot, { withFileTypes: true }))
+      .filter((entry) =>
+        entry.isDirectory() && existsSync(path.join(skillsRoot, entry.name, "SKILL.md"))
+      )
+      .map((entry) => entry.name)
+      .sort()
+
+    const rows = [...table.matchAll(/\| `([a-z0-9-]+)`( \(manual\))? \|$/gm)]
+    expect(rows.map((row) => row[1]).sort()).toEqual(skills)
+
+    const manual: string[] = []
+    for (const skill of skills) {
+      const body = await Bun.file(path.join(skillsRoot, skill, "SKILL.md")).text()
+      if (/^disable-model-invocation: true$/m.test(body)) manual.push(skill)
+    }
+    expect(rows.filter((row) => row[2]).map((row) => row[1]).sort()).toEqual(manual)
+  })
+
+  test("every skill count stated in the README matches the skills directory", async () => {
+    const readme = await Bun.file(path.join(process.cwd(), "README.md")).text()
+    const { readdir } = await import("fs/promises")
+    const skillsRoot = path.join(process.cwd(), "skills")
+    const skillCount = (await readdir(skillsRoot, { withFileTypes: true }))
+      .filter((entry) =>
+        entry.isDirectory() && existsSync(path.join(skillsRoot, entry.name, "SKILL.md"))
+      ).length
+
+    const stated = [
+      readme.match(/badge\/skills-(\d+)-/)?.[1],
+      readme.match(/a plugin of (\d+) skills/)?.[1],
+      readme.match(/^(\d+) skills, grouped by/m)?.[1],
+    ]
+
+    expect(stated.every((value) => value !== undefined)).toBe(true)
+    expect(stated.map(Number)).toEqual([skillCount, skillCount, skillCount])
+  })
+
+  // Hosts install the repo's skills/ tree as the plugin payload. A sibling
+  // directory without SKILL.md (the #1551 catalog landing under skills/guides)
+  // ships user docs with every install. The catalog lives in docs/guides/.
+  test("skills/ contains only skill directories", async () => {
+    const { readdir } = await import("fs/promises")
+    const skillsRoot = path.join(process.cwd(), "skills")
+    const extras = (await readdir(skillsRoot, { withFileTypes: true }))
+      .filter((entry) =>
+        entry.isDirectory() && !existsSync(path.join(skillsRoot, entry.name, "SKILL.md"))
+      )
+      .map((entry) => entry.name)
+      .sort()
+    expect(extras).toEqual([])
   })
 
   test("builds a stable compound-engineering manifest description", async () => {
@@ -338,6 +476,60 @@ describe("release metadata", () => {
     ).toBe(true)
   })
 
+  test("reports a materialized (non-local) Codex marketplace source as a structural error", async () => {
+    const root = await makeFixtureRoot()
+    await writeFile(
+      path.join(root, ".agents", "plugins", "marketplace.json"),
+      JSON.stringify(
+        {
+          name: "compound-engineering-plugin",
+          plugins: [
+            {
+              name: "compound-engineering",
+              source: {
+                source: "url",
+                url: "https://github.com/EveryInc/compound-engineering-plugin.git",
+              },
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    )
+
+    const result = await syncReleaseMetadata({ root, write: false })
+
+    expect(
+      result.errors.some(
+        (err) => err.includes(".agents/plugins/marketplace.json") && err.includes("#1226"),
+      ),
+    ).toBe(true)
+  })
+
+  test("accepts a co-located local Codex marketplace source", async () => {
+    const root = await makeFixtureRoot()
+    await writeFile(
+      path.join(root, ".agents", "plugins", "marketplace.json"),
+      JSON.stringify(
+        {
+          name: "compound-engineering-plugin",
+          plugins: [
+            { name: "compound-engineering", source: { source: "local", path: "./" } },
+          ],
+        },
+        null,
+        2,
+      ),
+    )
+
+    const result = await syncReleaseMetadata({ root, write: false })
+
+    expect(
+      result.errors.some((err) => err.includes(".agents/plugins/marketplace.json")),
+    ).toBe(false)
+  })
+
   test("reports package.json version drift without auto-correcting", async () => {
     const root = await makeFixtureRoot()
     await writeFile(
@@ -437,6 +629,111 @@ describe("release metadata", () => {
     expect(result.errors.some((err) => err.includes(".kimi-plugin/plugin.json is missing"))).toBe(true)
   })
 
+  test("reports missing Antigravity manifest as a structural error", async () => {
+    const root = await makeFixtureRoot()
+    await Bun.$`rm ${path.join(root, ".antigravity-plugin", "plugin.json")}`.quiet()
+
+    const result = await syncReleaseMetadata({ root, write: false })
+
+    expect(result.errors.some((err) => err.includes(".antigravity-plugin/plugin.json is missing"))).toBe(true)
+
+    const antigravityPath = path.join(root, ".antigravity-plugin", "plugin.json")
+    expect(result.updates.filter((u) => u.path === antigravityPath)).toEqual([
+      { path: antigravityPath, changed: false },
+    ])
+  })
+
+  test("reports Antigravity plugin.json missing logo file as a structural error", async () => {
+    const root = await makeFixtureRoot()
+    await writeFile(
+      path.join(root, ".antigravity-plugin", "plugin.json"),
+      JSON.stringify(
+        {
+          name: "compound-engineering",
+          version: "2.42.0",
+          description: "old",
+          logo: "assets/missing.png",
+        },
+        null,
+        2,
+      ),
+    )
+
+    const result = await syncReleaseMetadata({ root, write: false })
+
+    expect(
+      result.errors.some(
+        (err) =>
+          err.includes(".antigravity-plugin/plugin.json") &&
+          err.includes("assets/missing.png") &&
+          err.includes("does not exist"),
+      ),
+    ).toBe(true)
+  })
+
+  test("reports Antigravity manifest version drift without auto-correcting", async () => {
+    const root = await makeFixtureRoot()
+    const antigravityPath = path.join(root, ".antigravity-plugin", "plugin.json")
+    await writeFile(
+      antigravityPath,
+      JSON.stringify(
+        {
+          name: "compound-engineering",
+          version: "2.41.0",
+          description: "old",
+          logo: "assets/logo.png",
+        },
+        null,
+        2,
+      ),
+    )
+
+    const result = await syncReleaseMetadata({ root, write: true })
+    const antigravityUpdate = result.updates.find((u) => u.path === antigravityPath)
+
+    expect(antigravityUpdate).toBeDefined()
+    expect(antigravityUpdate!.changed).toBe(true)
+
+    const afterContents = JSON.parse(await Bun.file(antigravityPath).text())
+    expect(afterContents.version).toBe("2.41.0")
+  })
+
+  test("rewrites Antigravity plugin.json description on write when drifted from Claude", async () => {
+    const root = await makeFixtureRoot()
+    await writeFile(
+      path.join(root, ".claude-plugin", "plugin.json"),
+      JSON.stringify(
+        {
+          version: "2.42.0",
+          description: "Brainstorm, plan, debug, review, and compound learnings with AI agents",
+        },
+        null,
+        2,
+      ),
+    )
+    const antigravityPath = path.join(root, ".antigravity-plugin", "plugin.json")
+    await writeFile(
+      antigravityPath,
+      JSON.stringify(
+        {
+          name: "compound-engineering",
+          version: "2.42.0",
+          description: "stale antigravity description",
+          logo: "assets/logo.png",
+        },
+        null,
+        2,
+      ),
+    )
+
+    await syncReleaseMetadata({ root, write: true })
+
+    const afterContents = JSON.parse(await Bun.file(antigravityPath).text())
+    expect(afterContents.description).toBe(
+      "Brainstorm, plan, debug, review, and compound learnings with AI agents",
+    )
+  })
+
   test("reports missing Devin manifest as a structural error", async () => {
     const root = await makeFixtureRoot()
     await Bun.$`rm ${path.join(root, ".devin-plugin", "plugin.json")}`.quiet()
@@ -452,6 +749,90 @@ describe("release metadata", () => {
       { path: devinPath, changed: false },
     ])
   })
+
+  test("reports missing omp marketplace catalog as a structural error", async () => {
+    const root = await makeFixtureRoot()
+    await Bun.$`rm ${path.join(root, ".omp-plugin", "marketplace.json")}`.quiet()
+
+    const result = await syncReleaseMetadata({ root, write: false })
+
+    expect(result.errors.some((err) => err.includes(".omp-plugin/marketplace.json is missing"))).toBe(true)
+  })
+
+  test("flags omp catalog plugin-version drift without rewriting the version", async () => {
+    const root = await makeFixtureRoot()
+    const ompPath = path.join(root, ".omp-plugin", "marketplace.json")
+    await writeFile(
+      ompPath,
+      JSON.stringify(
+        {
+          name: "compound-engineering-plugin",
+          plugins: [{ name: "compound-engineering", version: "2.41.0", source: "./" }],
+        },
+        null,
+        2,
+      ),
+    )
+
+    const result = await syncReleaseMetadata({ root, write: true })
+
+    // Drift is detect-only: release-please owns the version write via the
+    // root component's extra-files, so sync must flag but never bump it.
+    const ompUpdate = result.updates.find((u) => u.path === ompPath)
+    expect(ompUpdate).toBeDefined()
+    expect(ompUpdate?.changed).toBe(true)
+    const written = JSON.parse(await Bun.file(ompPath).text())
+    expect(written.plugins[0].version).toBe("2.41.0")
+  })
+
+  test("reports omp catalog plugin entry without a version as a structural error", async () => {
+    const root = await makeFixtureRoot()
+    await writeFile(
+      path.join(root, ".omp-plugin", "marketplace.json"),
+      JSON.stringify(
+        {
+          name: "compound-engineering-plugin",
+          plugins: [{ name: "compound-engineering", source: "./" }],
+        },
+        null,
+        2,
+      ),
+    )
+
+    const result = await syncReleaseMetadata({ root, write: false })
+
+    expect(
+      result.errors.some(
+        (err) =>
+          err.includes(".omp-plugin/marketplace.json") &&
+          err.includes('missing required field "version"'),
+      ),
+    ).toBe(true)
+  })
+
+  test("reports omp marketplace plugin-list drift as a structural error", async () => {
+    const root = await makeFixtureRoot()
+    await writeFile(
+      path.join(root, ".omp-plugin", "marketplace.json"),
+      JSON.stringify(
+        {
+          name: "compound-engineering-plugin",
+          plugins: [{ name: "some-other-plugin", version: "1.0.0", source: "./" }],
+        },
+        null,
+        2,
+      ),
+    )
+
+    const result = await syncReleaseMetadata({ root, write: false })
+
+    expect(
+      result.errors.some(
+        (err) => err.includes(".omp-plugin/marketplace.json") && err.includes("does not match"),
+      ),
+    ).toBe(true)
+  })
+
 
   test("reports Devin plugin.json name mismatch as structural error", async () => {
     const root = await makeFixtureRoot()
@@ -622,39 +1003,6 @@ describe("release metadata", () => {
     ).toBe(true)
   })
 
-  test("reports Codex marketplace root-local plugin source as structural error", async () => {
-    const root = await makeFixtureRoot()
-    await writeFile(
-      path.join(root, ".agents", "plugins", "marketplace.json"),
-      JSON.stringify(
-        {
-          name: "compound-engineering-plugin",
-          plugins: [
-            {
-              name: "compound-engineering",
-              source: {
-                source: "local",
-                path: "./",
-              },
-            },
-          ],
-        },
-        null,
-        2,
-      ),
-    )
-    const result = await syncReleaseMetadata({ root, write: false })
-
-    expect(
-      result.errors.some(
-        (err) =>
-          err.includes(".agents/plugins/marketplace.json") &&
-          err.includes("compound-engineering") &&
-          err.includes('source.path "./"'),
-      ),
-    ).toBe(true)
-  })
-
   test("reports Kimi marketplace plugin-list mismatch as structural error", async () => {
     const root = await makeFixtureRoot()
     await writeFile(
@@ -777,8 +1125,172 @@ describe("release metadata", () => {
         err.includes(".codex-plugin") ||
         err.includes(".agents/plugins") ||
         err.includes(".kimi-plugin") ||
-        err.includes(".devin-plugin"),
+        err.includes(".devin-plugin") ||
+        err.includes(".antigravity-plugin"),
     )
     expect(nativePluginErrors).toEqual([])
+  })
+})
+
+/** Agent Plugins v1.0.0 root-manifest authoring rules (pinned locally; no schema fetch). */
+const AGENT_PLUGINS_SCHEMA =
+  "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+const AGENT_PLUGINS_NAME_PATTERN =
+  /^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/
+const AGENT_PLUGINS_PERMITTED_KEYS = new Set([
+  "$schema",
+  "name",
+  "version",
+  "description",
+  "author",
+  "homepage",
+  "repository",
+  "license",
+  "keywords",
+  "extensions",
+])
+const AGENT_PLUGINS_AUTHOR_KEYS = new Set(["name", "email", "url"])
+const AGENT_PLUGINS_STRING_FIELDS = [
+  "version",
+  "description",
+  "homepage",
+  "repository",
+  "license",
+] as const
+
+function agentPluginsManifestErrors(manifest: Record<string, unknown>): string[] {
+  const errors: string[] = []
+
+  // $schema is deliberately absent while any SKILL.md exceeds Codex's 8000-byte
+  // Agent Plugin prompt bound (see tests/codex-skill-prompt-budget.test.ts, #1412).
+  if (manifest.$schema !== undefined && manifest.$schema !== AGENT_PLUGINS_SCHEMA) {
+    errors.push(`$schema must be ${AGENT_PLUGINS_SCHEMA} when present`)
+  }
+
+  if (typeof manifest.name !== "string") {
+    errors.push("name must be a string")
+  } else if (
+    manifest.name.length < 1 ||
+    manifest.name.length > 64 ||
+    !AGENT_PLUGINS_NAME_PATTERN.test(manifest.name)
+  ) {
+    errors.push("name must match Agent Plugins §5.5 constraints")
+  }
+
+  for (const key of Object.keys(manifest)) {
+    if (!AGENT_PLUGINS_PERMITTED_KEYS.has(key)) {
+      errors.push(`unknown top-level field: ${key}`)
+    }
+  }
+
+  if (manifest.author !== undefined) {
+    if (
+      typeof manifest.author !== "object" ||
+      manifest.author === null ||
+      Array.isArray(manifest.author)
+    ) {
+      errors.push("author must be an object")
+    } else {
+      for (const [key, value] of Object.entries(manifest.author as Record<string, unknown>)) {
+        if (!AGENT_PLUGINS_AUTHOR_KEYS.has(key)) {
+          errors.push(`author has unknown field: ${key}`)
+        } else if (typeof value !== "string") {
+          errors.push(`author.${key} must be a string`)
+        }
+      }
+    }
+  }
+
+  for (const field of AGENT_PLUGINS_STRING_FIELDS) {
+    if (manifest[field] !== undefined && typeof manifest[field] !== "string") {
+      errors.push(`${field} must be a string`)
+    }
+  }
+
+  if (manifest.keywords !== undefined) {
+    if (
+      !Array.isArray(manifest.keywords) ||
+      manifest.keywords.some((item) => typeof item !== "string")
+    ) {
+      errors.push("keywords must be an array of strings")
+    }
+  }
+
+  if (manifest.extensions !== undefined) {
+    if (
+      typeof manifest.extensions !== "object" ||
+      manifest.extensions === null ||
+      Array.isArray(manifest.extensions)
+    ) {
+      errors.push("extensions must be an object")
+    } else {
+      for (const [ns, value] of Object.entries(
+        manifest.extensions as Record<string, unknown>,
+      )) {
+        if (typeof value !== "object" || value === null || Array.isArray(value)) {
+          errors.push(`extensions.${ns} must be an object`)
+        }
+      }
+    }
+  }
+
+  return errors
+}
+
+describe("Agent Plugins root manifest conformance", () => {
+  test("repo root plugin.json matches Agent Plugins v1.0.0 authoring rules", async () => {
+    const repoRoot = path.join(import.meta.dir, "..")
+    const manifest = JSON.parse(
+      await Bun.file(path.join(repoRoot, "plugin.json")).text(),
+    ) as Record<string, unknown>
+
+    expect(agentPluginsManifestErrors(manifest)).toEqual([])
+  })
+
+  test("rejects the legacy Antigravity $schema value", () => {
+    const errors = agentPluginsManifestErrors({
+      $schema: "https://antigravity.google/schemas/v1/plugin.json",
+      name: "compound-engineering",
+      version: "3.21.4",
+    })
+    expect(errors.some((e) => e.includes("$schema"))).toBe(true)
+  })
+
+  test("rejects unknown top-level fields (authoring closed-set)", () => {
+    const errors = agentPluginsManifestErrors({
+      $schema: AGENT_PLUGINS_SCHEMA,
+      name: "compound-engineering",
+      commands: [],
+    })
+    expect(errors.some((e) => e.includes("unknown top-level field: commands"))).toBe(true)
+  })
+
+  test("rejects author objects with extra fields", () => {
+    const errors = agentPluginsManifestErrors({
+      $schema: AGENT_PLUGINS_SCHEMA,
+      name: "compound-engineering",
+      author: { name: "x", twitter: "@x" },
+    })
+    expect(errors.some((e) => e.includes("author has unknown field: twitter"))).toBe(true)
+  })
+
+  test("rejects wrong-typed permitted fields", () => {
+    const errors = agentPluginsManifestErrors({
+      $schema: AGENT_PLUGINS_SCHEMA,
+      name: "compound-engineering",
+      repository: { type: "git", url: "https://example.com" },
+    })
+    expect(errors.some((e) => e.includes("repository must be a string"))).toBe(true)
+  })
+
+  test("rejects non-object extensions values", () => {
+    const errors = agentPluginsManifestErrors({
+      $schema: AGENT_PLUGINS_SCHEMA,
+      name: "compound-engineering",
+      extensions: { "com.example.client": "not-an-object" },
+    })
+    expect(errors.some((e) => e.includes("extensions.com.example.client must be an object"))).toBe(
+      true,
+    )
   })
 })

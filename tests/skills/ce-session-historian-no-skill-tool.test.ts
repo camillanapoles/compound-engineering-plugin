@@ -6,9 +6,11 @@ const AGENT_PATH = path.join(
   process.cwd(),
   "skills/ce-compound/references/agents/session-historian.md",
 )
+// The session-history flow moved into the reference the body names at that step;
+// its dispatch and repo-filter invariants moved with it.
 const COMPOUND_SKILL_PATH = path.join(
   process.cwd(),
-  "skills/ce-compound/SKILL.md",
+  "skills/ce-compound/references/session-history.md",
 )
 const AGENT_BODY = readFileSync(AGENT_PATH, "utf8")
 const COMPOUND_SKILL_BODY = readFileSync(COMPOUND_SKILL_PATH, "utf8")
@@ -72,5 +74,28 @@ describe("session-historian prompt no-Skill-tool regression guard", () => {
     expect(COMPOUND_SKILL_BODY).not.toContain('discover-sessions.sh" <repo> <days>')
     expect(COMPOUND_SKILL_BODY).not.toContain("--cwd-filter <repo>")
     expect(COMPOUND_SKILL_BODY).not.toContain("<resolved repo root")
+  })
+})
+
+describe("session-historian omp platform contract", () => {
+  test("input, synthesis, and output contracts include omp", () => {
+    expect(AGENT_BODY).toContain("`platform` — `claude`, `codex`, `cursor`, `pi`, or `omp`")
+    expect(AGENT_BODY).toContain("`cwd` — working directory when present (Claude, Codex, Pi, and omp)")
+    expect(AGENT_BODY).toContain("Claude Code + Codex + Cursor + Pi + omp")
+    expect(AGENT_BODY).toContain("[N] Pi, [N] omp")
+  })
+})
+
+describe("extract-metadata JSONL contract", () => {
+  // #1945: agents fed the multi-line output to one whole-document JSON parse and
+  // failed with "Extra data". xargs can also emit several _meta lines.
+  test("the discovery step says the output is JSONL and totals files_processed", () => {
+    expect(COMPOUND_SKILL_BODY).toMatch(/prints JSONL/)
+    expect(COMPOUND_SKILL_BODY).toMatch(/`files_processed` total is the sum across its `_meta` lines/)
+  })
+
+  test("historian prompt falls back to ts when last_ts is absent", () => {
+    // Cursor sessions and transcripts with no tail timestamp have ts and no last_ts.
+    expect(AGENT_BODY).toMatch(/`last_ts`[^\n]*when absent, use `ts`/)
   })
 })

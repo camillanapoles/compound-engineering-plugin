@@ -2,145 +2,127 @@ import { readFileSync } from "fs"
 import path from "path"
 import { describe, expect, test } from "bun:test"
 
-const SKILL_PATH = path.join(process.cwd(), "skills/ce-explain/SKILL.md")
-const SKILL_BODY = readFileSync(SKILL_PATH, "utf8")
+const ROOT = path.join(process.cwd(), "skills/ce-explain")
+const read = (file: string) => readFileSync(path.join(ROOT, file), "utf8")
+const body = read("SKILL.md")
+const intake = read("references/intake.md")
+const destinations = read("references/destinations.md")
+const checkIn = read("references/check-in.md")
+const html = read("references/explainer-html.md")
+const markdown = read("references/explainer-markdown.md")
+const orchestration = read("references/orchestration.md")
 
-// Regression guard mirroring tests/skills/ce-plan-handoff-routing.test.ts
-// (issue #714 class): SKILL.md content caches at session start while reference
-// files load on demand, so the bare per-option action for the Phase 6
-// destination ask and the outbound handoffs MUST live inline in SKILL.md —
-// not solely in references/destinations.md. Symptom when this regresses: the
-// agent renders the destination menu, the user picks an option, and the agent
-// stops in prose without firing the action.
-describe("ce-explain destination and handoff routing", () => {
-  const phaseStart = SKILL_BODY.indexOf("### Phase 6")
+function phase(start: string, end?: string): string {
+  const from = body.indexOf(start)
+  expect(from).toBeGreaterThanOrEqual(0)
+  if (!end) return body.slice(from)
+  const to = body.indexOf(end, from)
+  expect(to).toBeGreaterThan(from)
+  return body.slice(from, to)
+}
 
-  test("SKILL.md contains the Phase 6 destination-ask region", () => {
-    expect(
-      phaseStart,
-      "ce-explain SKILL.md no longer contains the '### Phase 6' heading — the test anchor needs updating, or the destination ask was removed.",
-    ).toBeGreaterThan(-1)
+describe("ce-explain consumer contract", () => {
+  test("understanding is distinct from judgment and caller identity does not select delivery", () => {
+    expect(body).toContain("documented rationale, inference, and unknowns")
+    expect(body).toContain("Do not infer the output from the caller's identity alone")
+    expect(body).toContain("leave continuation to its owner")
+    expect(body).toContain("Use `ce-pov` to judge")
+    expect(body).toContain("return the unresolved question and its consequence")
   })
 
-  const phaseRegion = phaseStart > -1 ? SKILL_BODY.slice(phaseStart) : ""
+  test("artifact work is conditional before scratch creation and rendering", () => {
+    expect(intake).toMatch(/Select delivery before creating a run directory/)
+    expect(intake).toContain("selects the subject, not whether a document must be created")
+    expect(phase("### Phase 2", "### Phase 3")).toMatch(/only when an artifact or an evidence dossier needs one/)
+    expect(phase("### Phase 3", "### Phase 4")).toMatch(/return that content directly/)
+    expect(body).not.toContain("mode:return-to-caller")
+  })
 
-  test("inline routing exists for every destination option", () => {
-    const optionFragments: { name: string; fragment: string }[] = [
-      { name: "Artifact surface", fragment: "Artifact surface" },
-      { name: "Local file", fragment: "Local file" },
-      { name: "Publish to Proof", fragment: "Publish to Proof" },
-      { name: "Send to Thinkroom", fragment: "Send to Thinkroom" },
-      { name: "Leave it", fragment: "Leave it" },
-    ]
-    for (const { name, fragment } of optionFragments) {
-      const escaped = fragment.replace(/[.*+?^${}()|[\]\\`]/g, "\\$&")
-      // Bullet form: `- **<fragment>**` then a separator and at least one
-      // non-newline character of action text on the SAME line ([ \t]*, not
-      // \s*, so an empty-action bullet cannot match by spilling into the next
-      // bullet's leading `-`). The separator requires surrounding whitespace
-      // (` — ` / ` - `) so a mid-word hyphen in a qualifier like
-      // "(auto-generated)" cannot satisfy the action-separator match.
-      const inlineRoutingPattern = new RegExp(
-        `^- \\*\\*[^\\n]*${escaped}[^\\n]*\\*\\*[^\\n]*[ \\t][—-][ \\t]+[^\\n]+`,
-        "m",
-      )
-      expect(
-        inlineRoutingPattern.test(phaseRegion),
-        `ce-explain SKILL.md Phase 6 is missing inline routing for destination option "${name}". The bare per-option action MUST live in SKILL.md (not solely in references/destinations.md). See docs/solutions/skill-design/post-menu-routing-belongs-inline.md.`,
-      ).toBe(true)
+  test("destinations are requested, and their adapter must be read before action", () => {
+    expect(phase("### Phase 4")).toMatch(/destination was requested, read `references\/destinations.md` before acting/)
+    expect(destinations).toMatch(/Do not require a menu/)
+    for (const adapter of ["Publish a copy", "Local file"]) {
+      expect(destinations).toContain(`## ${adapter}`)
     }
+    expect(destinations).toContain("verify the resulting file, URL, or document reference")
+    expect(destinations).toContain("Do not substitute another publisher without authorization")
   })
 
-  test("ce-ideate and ce-simplify-code handoffs use the skill-invocation primitive", () => {
-    for (const target of ["ce-ideate", "ce-simplify-code"]) {
-      const bullet = phaseRegion.match(
-        new RegExp(`^- \\*\\*[^\\n]+\\*\\*[^\\n]*\`${target}\`[^\\n]+`, "m"),
-      )
-      expect(
-        bullet,
-        `ce-explain SKILL.md Phase 6 is missing the inline handoff bullet naming ${target}.`,
-      ).not.toBeNull()
-      expect(
-        /skill[\s-]?invocation|Skill tool|skill primitive/i.test(bullet![0]),
-        `ce-explain SKILL.md ${target} handoff must name the skill-invocation primitive so the agent fires the invocation rather than announcing a handoff in prose.`,
-      ).toBe(true)
+  test("the always-loaded body keeps the public-publishing stop class", () => {
+    expect(phase("### Phase 4")).toContain("never headless and never inferred")
+    expect(phase("### Phase 4")).toContain("do not publish; preserve the canonical file")
+  })
+
+  test("destination adapters execute through their owning capability", () => {
+    expect(destinations).toContain("Hand a publisher the complete canonical file")
+    expect(destinations).toContain("owns that adaptation; do not pre-process the file")
+  })
+
+  test("reader adaptation preserves accurate attribution without fixing voice or depth", () => {
+    expect(intake).toContain("Someone preparing to speak from the explanation is still its reader")
+    expect(intake).toContain("without changing the evidence or attributing others' work to the user")
+    for (const renderer of [html, markdown]) {
+      expect(renderer).toContain("consumer contract governs depth, voice, and layout")
+      expect(renderer).not.toContain("No second person")
+      expect(renderer).not.toContain("Same depth")
+      expect(renderer).not.toContain("every explainer leads with something to look at")
     }
-  })
-
-  test("ce-polish handoff is user-run, never skill-invoked", () => {
-    // ce-polish sets disable-model-invocation: true (pinned in
-    // EXPECTED_USER_INVOKED_SKILLS in tests/skill-conventions.test.ts), so the
-    // model cannot dispatch it via the Skill tool. The routing must present
-    // observations in chat and tell the user to run /ce-polish themselves.
-    const polishBullet = phaseRegion.match(/^- \*\*[^\n]*polish[^\n]*\*\*[^\n]+/im)
-    expect(
-      polishBullet,
-      "ce-explain SKILL.md Phase 6 is missing the inline UI/UX polish handoff bullet.",
-    ).not.toBeNull()
-    const line = polishBullet![0]
-    expect(
-      /tell the user to run\s+`\/ce-polish`|user-invoked only/i.test(line),
-      "ce-explain SKILL.md polish handoff must present observations in chat and route to a user-run /ce-polish.",
-    ).toBe(true)
-    expect(
-      /invoke the `ce-polish` skill/i.test(line),
-      "ce-explain SKILL.md polish handoff must NOT instruct invoking ce-polish via the skill primitive — it is user-invoked only (disable-model-invocation).",
-    ).toBe(false)
-  })
-
-  test("predict-then-reveal ordering rule is inline in SKILL.md", () => {
-    // R13: the leak-proof ordering is load-bearing and must not live only in
-    // references/check-in.md, which an agent might not load before acting.
-    expect(
-      /end the turn/i.test(SKILL_BODY) &&
-        /before the user's prediction turn ends/i.test(SKILL_BODY),
-      "ce-explain SKILL.md must carry the predict-then-reveal ordering rule inline (show raw change only, take the prediction, end the turn).",
-    ).toBe(true)
   })
 })
 
-// Cross-file parity guard (issue #1057): SKILL.md Phase 3 and
-// references/check-in.md deliberately BOTH carry the predict-then-reveal
-// protocol — the inline copy is load-bearing (AGENTS.md: "Inline the Trigger,
-// Not the Content"; the routing test above guards its presence), and the
-// reference holds the on-demand detail. Two independently-editable copies of
-// a safety-critical protocol can drift silently, so each load-bearing
-// invariant must survive in both files. These are structural matches, not
-// verbatim prose locks — the two copies already word the protocol slightly
-// differently, and future wording improvements are fine as long as every
-// invariant stays present in both.
-describe("ce-explain predict-then-reveal parity between SKILL.md and references/check-in.md", () => {
-  const CHECK_IN_PATH = path.join(process.cwd(), "skills/ce-explain/references/check-in.md")
-  const CHECK_IN_BODY = readFileSync(CHECK_IN_PATH, "utf8")
+describe("ce-explain preserved regressions", () => {
+  test("input tokens do not consume ordinary prose", () => {
+    expect(intake).toContain("If stripping it would garble the sentence, it was never a flag")
+    expect(intake).toContain("A token in flag position beats inference. A colon inside prose does not.")
+    expect(intake).toContain("a colon must not change the answer")
+    expect(intake).toContain("never silently substitute that default for a window the user did name")
+  })
 
-  const invariants: { name: string; pattern: RegExp }[] = [
-    {
-      name: "the prediction question (what the change does, and why it was made)",
-      pattern: /what do(?:es)?\s+(?:you think\s+)?this change do(?:es)?\b[\s\S]{0,40}?why (?:was it|it was) made/i,
-    },
-    {
-      name: "the turn-end rule (end the turn after the prediction prompt)",
-      pattern: /end the turn/i,
-    },
-    {
-      name: "the never-same-message rule (no explanation in the prediction-prompt message)",
-      pattern: /same message as the prediction prompt/i,
-    },
-  ]
+  test("missing diff scopes cannot silently become another subject", () => {
+    const grounding = orchestration
+    expect(grounding).toContain("**Empty range**")
+    expect(grounding).toContain("do not silently explain something else")
+    expect(grounding).toContain("request permits it or the user agrees")
+    expect(grounding).toContain("Otherwise return the unresolved scope to the caller")
+  })
 
-  const copies: { label: string; body: string }[] = [
-    { label: "SKILL.md", body: SKILL_BODY },
-    { label: "references/check-in.md", body: CHECK_IN_BODY },
-  ]
+  test("recap evidence is independent of the main agent's initial narrative", () => {
+    const grounding = orchestration
+    expect(grounding).toContain("Do not pre-scan, count, or characterize the window")
+    expect(grounding).toContain("dispatch a generic subagent directly")
+    expect(grounding).toContain("harness exposes no subagent primitive")
+    expect(grounding).toContain("run the scout inline")
+    expect(grounding).toContain("form no view of the window until it is done")
+    for (const renderer of [html, markdown]) expect(renderer).toContain("Never silently drop the tail")
+  })
 
-  for (const { name, pattern } of invariants) {
-    for (const { label, body } of copies) {
-      test(`${label} carries ${name}`, () => {
-        expect(
-          pattern.test(body),
-          `ce-explain ${label} no longer carries ${name}. The predict-then-reveal protocol is duplicated across SKILL.md and references/check-in.md by design; if the wording changed, keep the invariant present in BOTH copies (matching ${pattern}) so the copies cannot drift apart silently.`,
-        ).toBe(true)
-      })
-    }
-  }
+  test("teaching exercises never block the run (#1628)", () => {
+    expect(checkIn).toContain("Check yourself")
+    expect(checkIn).toContain("`Answers`")
+    expect(checkIn).toContain("attempt every question before any answer is in view")
+    expect(checkIn).toContain("request wins in both directions")
+    const compose = phase("### Phase 3", "### Phase 4")
+    expect(compose).toContain("never blocks on the check-in")
+    expect(compose).toContain("inline summary plus the file path")
+    const prefix = body.slice(0, body.indexOf("never blocks on the check-in"))
+    expect(Buffer.byteLength(prefix.replace(/\r?\n/g, "\r\n"))).toBeLessThan(8000)
+    for (const renderer of [html, markdown]) expect(renderer).toContain("questions first, then their answers")
+  })
+
+  test("standalone artifacts retain portability and metadata", () => {
+    expect(html).toContain("exact field labels `Date`, `Input shape`, and `Subject`")
+    expect(html).toContain("exactly one of `concept`, `diff`, `idea`, or `recap`")
+    expect(html).toContain("labelled exactly `Rendered for`")
+    expect(markdown).toContain("`rendered_for: <reader>`")
+    expect(html).toContain("No companion `.css`, `.js`, or `.svg` files")
+    expect(html).toContain("No external requests of any kind")
+    expect(html).toContain("No forms, no click handlers, no interactive quizzes")
+    expect(html).toContain("Class names and element IDs are ASCII-only")
+    expect(html).toContain("Ordinary source hyperlinks are allowed")
+    expect(markdown).toContain("No HTML elements")
+    expect(markdown).toContain("Label every fenced code block with its language")
+    expect(markdown).toContain("a host-specific file-and-line citation is not a language label")
+    expect(markdown).toContain("when the request identifies another reader")
+    for (const renderer of [html, markdown]) expect(renderer).toContain("a reader who skips them still gets the full explanation in text")
+  })
 })

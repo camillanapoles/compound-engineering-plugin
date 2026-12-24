@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Extract the conversation skeleton from a Claude Code, Codex, Cursor, or Pi JSONL session file.
+"""Extract the conversation skeleton from a Claude Code, Codex, Cursor, Pi, or oh-my-pi (omp) JSONL session file.
 
 Usage:
   cat <session.jsonl> | python3 extract-skeleton.py
   cat <session.jsonl> | python3 extract-skeleton.py --output PATH
 
-Auto-detects platform (Claude Code, Codex, Cursor, or Pi) from the JSONL structure.
+Auto-detects platform (Claude Code, Codex, Cursor, Pi, or oh-my-pi (omp)) from the JSONL structure.
 Extracts:
   - User messages (text only, no tool results)
   - Assistant text (no thinking/reasoning blocks)
@@ -36,6 +36,11 @@ parser.add_argument(
     help="Write extracted skeleton to PATH instead of stdout. Stdout receives a one-line _meta status.",
 )
 args = parser.parse_args()
+
+# Session logs are UTF-8; force UTF-8 I/O so Windows' cp1252 default can't crash
+# on non-Latin-1 content like emoji, smart quotes, or box-drawing (#1258).
+sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 # Capture-and-redirect when --output is set: prints in the rest of the script
 # go to the buffer; at the end the buffer is written to PATH and a status
@@ -218,22 +223,75 @@ def handle_claude(obj):
                     pending_tools.append(entry)
 
 
+# A few rollouts log one user turn twice, as user_message and as a UserMessage
+# item. Repeating the same words in a later turn is evidence, so key on the turn.
+codex_user_turns = set()
+codex_turn = {"id": None}
+
+
+def _codex_user(ts, text, turn_id):
+    user_text = text.split("</system_instruction>")[-1].strip()
+    key = (turn_id or codex_turn["id"], user_text)
+    if len(user_text) <= 15 or key in codex_user_turns:
+        return
+    codex_user_turns.add(key)
+    flush_tools()
+    print(f"[{ts}] [user] {user_text[:800]}")
+    print("---")
+    stats["user"] += 1
+
+
+def _codex_item_status(item):
+    code = item.get("exit_code")
+    if isinstance(code, int) and code != 0:
+        return f"error(exit {code})"
+    if item.get("status") == "failed":
+        return "error"
+    return "ok"
+
+
+def _codex_item(ts, item, turn_id):
+    if not isinstance(item, dict):
+        return
+    kind = item.get("type")
+    if kind == "UserMessage":
+        texts = [
+            block.get("text", "")
+            for block in item.get("content", [])
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        ]
+        _codex_user(ts, "\n".join(texts), turn_id)
+    elif kind == "CommandExecution":
+        command = item.get("command")
+        cmd_str = command[-1] if isinstance(command, list) and command else command
+        target = _safe_slice(cmd_str, 120)
+        if target:
+            pending_tools.append({"ts": ts, "name": "exec", "target": target, "status": _codex_item_status(item)})
+    elif kind == "FileChange":
+        changes = item.get("changes")
+        paths = ", ".join(changes) if isinstance(changes, dict) else ""
+        pending_tools.append({"ts": ts, "name": "edit", "target": paths[:120], "status": _codex_item_status(item)})
+    elif kind == "McpToolCall":
+        name = f"mcp {item.get('server', '')}.{item.get('tool', '')}"
+        pending_tools.append({"ts": ts, "name": name, "target": "", "status": _codex_item_status(item)})
+
+
 def handle_codex(obj):
     msg_type = obj.get("type")
     ts = obj.get("timestamp", "")[:19]
 
     if msg_type == "event_msg":
         p = obj.get("payload", {})
-        if p.get("type") == "user_message":
+        if p.get("type") == "task_started":
+            codex_turn["id"] = p.get("turn_id")
+
+        elif p.get("type") == "user_message":
             text = p.get("message", "")
-            if isinstance(text, str) and len(text) > 15:
-                parts = text.split("</system_instruction>")
-                user_text = parts[-1].strip() if parts else text
-                if len(user_text) > 15:
-                    flush_tools()
-                    print(f"[{ts}] [user] {user_text[:800]}")
-                    print("---")
-                    stats["user"] += 1
+            if isinstance(text, str):
+                _codex_user(ts, text, p.get("turn_id"))
+
+        elif p.get("type") == "item_completed":
+            _codex_item(ts, p.get("item"), p.get("turn_id"))
 
         elif p.get("type") == "exec_command_end":
             # This is the deduplicated result — has status info
@@ -337,7 +395,12 @@ def _pi_context_objects(objects):
 
 
 def handle_pi(obj):
-    """Pi sessions: type='message' with message.role and content blocks."""
+    """Pi/omp sessions: type='message' with message.role and content blocks.
+
+    omp's physical type:'title' slot line lands here too and returns below
+    like any non-message entry. type:'title_change' entries are a different
+    pi entry type — they also carry no message payload and return the same
+    way; do not conflate the two when filtering."""
     entry_type = obj.get("type")
     ts = obj.get("timestamp", "")[:19]
 
@@ -515,6 +578,9 @@ def handle_cursor(obj):
 # Auto-detect platform from first few lines, then process all
 detected = None
 buffer = []
+# omp files physically begin with a fixed-width type:'title' slot line before
+# the pi-shaped type:'session' header; bare pi files start with the header.
+seen_title_slot = False
 
 for line in sys.stdin:
     line = line.strip()
@@ -532,7 +598,9 @@ for line in sys.stdin:
         try:
             obj = json.loads(line)
             if obj.get("type") == "session" and "cwd" in obj:
-                detected = "pi"
+                detected = "omp" if seen_title_slot else "pi"
+            elif obj.get("type") == "title" and len(buffer) == 1:
+                seen_title_slot = True
             elif obj.get("type") in ("user", "assistant"):
                 detected = "claude"
             elif obj.get("type") in ("session_meta", "turn_context", "response_item", "event_msg"):
@@ -542,7 +610,7 @@ for line in sys.stdin:
         except (json.JSONDecodeError, KeyError):
             pass
 
-handlers = {"claude": handle_claude, "codex": handle_codex, "cursor": handle_cursor, "pi": handle_pi}
+handlers = {"claude": handle_claude, "codex": handle_codex, "cursor": handle_cursor, "pi": handle_pi, "omp": handle_pi}
 handler = handlers.get(detected, handle_codex)
 
 objects = []
@@ -552,7 +620,7 @@ for line in buffer:
     except (json.JSONDecodeError, KeyError):
         stats["parse_errors"] += 1
 
-if detected == "pi":
+if detected in ("pi", "omp"):
     objects = _pi_context_objects(objects)
 
 for obj in objects:
@@ -564,12 +632,15 @@ for obj in objects:
 # Flush any remaining buffered tools
 flush_tools()
 
+if stats["lines"] >= 200 and stats["tool"] == 0:
+    stats["warning"] = "no tool calls recognized in a long session; the format may have changed, so read the raw file"
+
 print(json.dumps({"_meta": True, **stats}))
 
 if args.output:
     body = sys.stdout.getvalue()
     sys.stdout = _original_stdout
-    with open(args.output, "w") as f:
+    with open(args.output, "w", encoding="utf-8") as f:
         f.write(body)
     bytes_written = os.path.getsize(args.output)
     print(json.dumps({"_meta": True, "wrote": args.output, "bytes": bytes_written, **stats}))

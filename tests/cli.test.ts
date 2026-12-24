@@ -1,8 +1,12 @@
-import { afterAll, describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test"
+import { runCommand } from "citty"
 import { promises as fs } from "fs"
 import path from "path"
 import os from "os"
+import installCommand from "../src/commands/install"
 import { materializeClaudePluginFixture } from "./helpers/claude-plugin-fixture"
+
+setDefaultTimeout(20_000)
 
 const fixture = materializeClaudePluginFixture(path.join(import.meta.dir, "fixtures", "sample-plugin"))
 const fixtureRoot = fixture.root
@@ -102,6 +106,31 @@ function envWithoutOpenCodeConfig(overrides: NodeJS.ProcessEnv = {}): NodeJS.Pro
 }
 
 describe("CLI", () => {
+  test.each([
+    "C:\\Users\\alice\\ce-plugin",
+    "C:/Users/alice/ce-plugin",
+    "\\\\server\\share\\ce-plugin",
+  ])("install treats missing Windows absolute path %s as local", async (input) => {
+    // Exercise Windows classification on every host without reaching a remote source.
+    const windowsIsAbsolute = path.win32.isAbsolute
+    const isAbsolute = spyOn(path, "isAbsolute").mockImplementation(windowsIsAbsolute)
+    const access = spyOn(fs, "access").mockRejectedValue(new Error("Missing plugin fixture"))
+    const spawn = spyOn(Bun, "spawn").mockImplementation(() => {
+      throw new Error("Local plugin paths must not clone a repository")
+    })
+
+    try {
+      await expect(runCommand(installCommand, {
+        rawArgs: [input, "--to", "opencode"],
+      })).rejects.toThrow(`Local plugin path not found: ${path.resolve(input)}`)
+      expect(spawn).not.toHaveBeenCalled()
+    } finally {
+      spawn.mockRestore()
+      access.mockRestore()
+      isAbsolute.mockRestore()
+    }
+  })
+
   test("install converts fixture plugin to OpenCode output", async () => {
     const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "cli-opencode-"))
 
@@ -173,7 +202,7 @@ describe("CLI", () => {
   test("install rejects native marketplace-only plugin targets", async () => {
     const repoRoot = path.join(import.meta.dir, "..")
 
-    for (const target of ["copilot", "droid", "qwen"]) {
+    for (const target of ["copilot", "droid", "qwen", "omp", "antigravity"]) {
       const proc = Bun.spawn([
         "bun",
         "run",
@@ -1964,6 +1993,7 @@ describe("CLI", () => {
     await fs.mkdir(path.join(tempHome, ".config", "opencode"), { recursive: true })
     await fs.mkdir(path.join(tempHome, ".codex"), { recursive: true })
     await fs.mkdir(path.join(tempHome, ".pi"), { recursive: true })
+    await fs.mkdir(path.join(tempHome, ".omp"), { recursive: true })
     await fs.mkdir(path.join(tempHome, ".factory"), { recursive: true })
     await fs.mkdir(path.join(tempHome, ".copilot"), { recursive: true })
     await fs.mkdir(path.join(tempHome, ".gemini", "antigravity-cli"), { recursive: true })
@@ -1999,10 +2029,11 @@ describe("CLI", () => {
     expect(stdout).toContain("Installed compound-engineering to codex")
     expect(stdout).toContain("Installed compound-engineering to opencode")
     expect(stdout).toContain("Installed compound-engineering to pi")
-    expect(stdout).toContain("Installed compound-engineering to antigravity")
+    expect(stdout).toContain("antigravity — native plugin install; skipped")
     expect(stdout).toContain("droid — native plugin install; skipped")
     expect(stdout).toContain("copilot — native plugin install; skipped")
     expect(stdout).toContain("qwen — native plugin install; skipped")
+    expect(stdout).toContain("omp — native plugin install; skipped")
     expect(stdout).not.toContain("cursor")
 
     expect(await exists(path.join(tempHome, ".config", "opencode", "opencode.json"))).toBe(true)
@@ -2011,7 +2042,7 @@ describe("CLI", () => {
     expect(await exists(path.join(tempHome, ".codex", "agents", "compound-engineering", "security-sentinel.toml"))).toBe(true)
     expect(await exists(path.join(tempHome, ".codex", "skills", "compound-engineering", "skill-one", "SKILL.md"))).toBe(false)
     expect(await exists(path.join(tempHome, ".pi", "agent", "skills", "skill-one", "SKILL.md"))).toBe(true)
-    expect(await exists(path.join(tempCwd, ".agy", "skills", "skill-one", "SKILL.md"))).toBe(true)
+    expect(await exists(path.join(tempCwd, ".agy", "skills", "skill-one", "SKILL.md"))).toBe(false)
     expect(await exists(path.join(tempCwd, ".kiro", "skills", "skill-one", "SKILL.md"))).toBe(false)
     expect(await exists(path.join(tempHome, ".qwen", "extensions", "compound-engineering", "qwen-extension.json"))).toBe(false)
   })

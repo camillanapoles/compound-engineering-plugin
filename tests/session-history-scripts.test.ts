@@ -12,13 +12,15 @@ const FIXTURES_DIR = path.join(__dirname, "fixtures/session-history")
 async function runScript(
   scriptName: string,
   args: string[] = [],
-  stdin?: string
+  stdin?: string,
+  env?: Record<string, string>
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const scriptPath = path.join(SCRIPTS_DIR, scriptName)
   const proc = Bun.spawn(["python3", scriptPath, ...args], {
     stdin: stdin ? new TextEncoder().encode(stdin) : undefined,
     stdout: "pipe",
     stderr: "pipe",
+    ...(env ? { env: { ...process.env, ...env } } : {}),
   })
   const stdout = await new Response(proc.stdout).text()
   const stderr = await new Response(proc.stderr).text()
@@ -272,6 +274,7 @@ describe("extract-metadata", () => {
     expect(session.branch).toBe("feat/auth-fix")
     expect(session.session).toBe("test-claude-session-1")
     expect(session.ts).toContain("2026-04-05")
+    expect(session.cwd).toBe("/Users/test/Code/my-repo")
   })
 
   test("detects Codex platform and extracts CWD", async () => {
@@ -311,23 +314,93 @@ describe("extract-metadata", () => {
     expect(session.last_ts).toContain("2026-04-07T09:01:20")
   })
 
+  test("detects omp title-slot shape as omp, not pi", async () => {
+    // omp files physically begin with a type:'title' slot line before the
+    // pi-shaped session header; try_omp runs before try_pi so the file must
+    // not fall through to the pi detector.
+    const { stdout, exitCode } = await runScript("extract-metadata.py", [
+      path.join(FIXTURES_DIR, "omp-session.jsonl"),
+    ])
+    expect(exitCode).toBe(0)
+    const lines = parseJsonLines(stdout)
+    const session = lines.find((l) => !l._meta)
+    expect(session.platform).toBe("omp")
+    expect(session.cwd).toBe("/Users/test/Code/my-repo")
+    expect(session.session).toBe("test-omp-session-1")
+    expect(session.ts).toContain("2026-04-07")
+    expect(session.last_ts).toContain("2026-04-07T09:01:20")
+  })
+
   test("batch mode processes multiple files", async () => {
     const { stdout, exitCode } = await runScript("extract-metadata.py", [
       path.join(FIXTURES_DIR, "claude-session.jsonl"),
       path.join(FIXTURES_DIR, "codex-session.jsonl"),
       path.join(FIXTURES_DIR, "cursor-session.jsonl"),
       path.join(FIXTURES_DIR, "pi-session.jsonl"),
+      path.join(FIXTURES_DIR, "omp-session.jsonl"),
     ])
     expect(exitCode).toBe(0)
     const lines = parseJsonLines(stdout)
     const meta = lines.find((l) => l._meta)
-    expect(meta.files_processed).toBe(4)
+    expect(meta.files_processed).toBe(5)
     expect(meta.parse_errors).toBe(0)
     const platforms = lines.filter((l) => !l._meta).map((l) => l.platform)
     expect(platforms).toContain("claude")
     expect(platforms).toContain("codex")
     expect(platforms).toContain("cursor")
     expect(platforms).toContain("pi")
+    expect(platforms).toContain("omp")
+  })
+
+  test("detects Claude sessions whose metadata preamble exceeds 25 records", async () => {
+    // Issue #1727: resumed Claude Code sessions front-load dozens of
+    // non-message records (queue-operation, system, hook, file-history-snapshot,
+    // ...) before the first user record that carries gitBranch. A scan capped
+    // at the first 25 lines drops the session and reports it as a parse error.
+    const preamble = [
+      ...Array(10).fill("queue-operation"),
+      ...Array(10).fill("system"),
+      ...Array(10).fill("hook"),
+    ]
+      .map((t) => JSON.stringify({ type: t, value: "x" }))
+      .join("\n")
+    const base = await Bun.file(
+      path.join(FIXTURES_DIR, "claude-session.jsonl")
+    ).text()
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ce-resumed-meta-"))
+    const file = path.join(dir, "session.jsonl")
+    fs.writeFileSync(file, preamble + "\n" + base)
+    try {
+      const { stdout, exitCode } = await runScript("extract-metadata.py", [file])
+      expect(exitCode).toBe(0)
+      const lines = parseJsonLines(stdout)
+      const session = lines.find((l) => !l._meta)
+      expect(session.platform).toBe("claude")
+      expect(session.branch).toBe("feat/auth-fix")
+      const meta = lines.find((l) => l._meta)
+      expect(meta.files_processed).toBe(1)
+      expect(meta.parse_errors).toBe(0)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("counts files with no recognizable metadata separately from parse errors", async () => {
+    // Issue #1727: a readable file that matches no platform is not a parse
+    // error. parse_errors is reserved for files that could not be read.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ce-nometa-"))
+    const file = path.join(dir, "session.jsonl")
+    fs.writeFileSync(file, JSON.stringify({ type: "unknown" }) + "\n")
+    try {
+      const { stdout, exitCode } = await runScript("extract-metadata.py", [file])
+      expect(exitCode).toBe(0)
+      const meta = parseJsonLines(stdout).find((l) => l._meta)
+      expect(meta.files_processed).toBe(1)
+      expect(meta.parse_errors).toBe(0)
+      expect(meta.files_without_metadata).toBe(1)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   test("--cwd-filter excludes non-matching Codex sessions", async () => {
@@ -370,20 +443,108 @@ describe("extract-metadata", () => {
     expect(sessions[0].cwd).toContain("my-repo")
   })
 
-  test("--cwd-filter excludes sibling Pi repos when given an absolute repo root", async () => {
+  async function extractWithCwd(
+    fixture: string,
+    sessionCwd: string,
+    cwdFilter: string
+  ) {
     const tempDir = await fs.promises.mkdtemp(
-      path.join(os.tmpdir(), "pi-cwd-filter-")
+      path.join(os.tmpdir(), "cwd-filter-")
     )
-    const sessionPath = path.join(tempDir, "pi-sibling-session.jsonl")
-    const sibling = (await Bun.file(
-      path.join(FIXTURES_DIR, "pi-session.jsonl")
-    ).text()).replace(
-      '"cwd":"/Users/test/Code/my-repo"',
-      '"cwd":"/Users/test/Code/my-repo-old"'
-    )
-
+    const sessionPath = path.join(tempDir, path.basename(fixture))
     try {
-      await fs.promises.writeFile(sessionPath, sibling)
+      const body = (await Bun.file(
+        path.join(FIXTURES_DIR, fixture)
+      ).text()).replace(
+        '"cwd":"/Users/test/Code/my-repo"',
+        `"cwd":"${sessionCwd}"`
+      )
+      await fs.promises.writeFile(sessionPath, body)
+      const { stdout, exitCode } = await runScript("extract-metadata.py", [
+        "--cwd-filter",
+        cwdFilter,
+        sessionPath,
+      ])
+      return { exitCode, lines: parseJsonLines(stdout) }
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true })
+    }
+  }
+
+  const cwdFilterCases = [
+    {
+      name: "keeps Claude sessions whose cwd is an ancestor of the repo",
+      fixture: "claude-session.jsonl",
+      cwd: "/Users/test/Code",
+      filter: "/Users/test/Code/my-repo",
+      keep: "/Users/test/Code",
+    },
+    {
+      name: "keeps Claude sessions whose cwd is inside the repo",
+      fixture: "claude-session.jsonl",
+      cwd: "/Users/test/Code/my-repo/packages/app",
+      filter: "/Users/test/Code/my-repo",
+      keep: "/Users/test/Code/my-repo/packages/app",
+    },
+    {
+      name: "excludes sibling Claude repos when given an absolute repo root",
+      fixture: "claude-session.jsonl",
+      cwd: "/Users/test/Code/my-repo-old",
+      filter: "/Users/test/Code/my-repo",
+      keep: null,
+    },
+    {
+      name: "basename match uses path-component boundaries",
+      fixture: "codex-session.jsonl",
+      cwd: "/Users/test/Code/my-repo-old",
+      filter: "my-repo",
+      keep: null,
+    },
+    {
+      name: "excludes sibling Pi repos when given an absolute repo root",
+      fixture: "pi-session.jsonl",
+      cwd: "/Users/test/Code/my-repo-old",
+      filter: "/Users/test/Code/my-repo",
+      keep: null,
+    },
+    {
+      name: "treats Windows drive paths as case-insensitive",
+      fixture: "claude-session.jsonl",
+      cwd: "C:/Users/Me/Repo",
+      filter: "c:/users/me/repo",
+      keep: "C:/Users/Me/Repo",
+    },
+  ] as const
+
+  for (const cse of cwdFilterCases) {
+    test(`--cwd-filter ${cse.name}`, async () => {
+      const { exitCode, lines } = await extractWithCwd(
+        cse.fixture,
+        cse.cwd,
+        cse.filter
+      )
+      expect(exitCode).toBe(0)
+      const sessions = lines.filter((l) => !l._meta)
+      if (cse.keep) {
+        expect(sessions.length).toBe(1)
+        expect(sessions[0].cwd).toBe(cse.keep)
+      } else {
+        expect(sessions.length).toBe(0)
+        expect(lines.find((l) => l._meta).filtered_by_cwd).toBe(1)
+      }
+    })
+  }
+
+  test("--cwd-filter drops Claude sessions that have no recorded cwd", async () => {
+    const tempDir = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), "claude-no-cwd-")
+    )
+    const sessionPath = path.join(tempDir, "claude-session.jsonl")
+    try {
+      const body = (await Bun.file(
+        path.join(FIXTURES_DIR, "claude-session.jsonl")
+      ).text()).replace(',"cwd":"/Users/test/Code/my-repo"', "")
+      await fs.promises.writeFile(sessionPath, body)
       const { stdout, exitCode } = await runScript("extract-metadata.py", [
         "--cwd-filter",
         "/Users/test/Code/my-repo",
@@ -396,6 +557,137 @@ describe("extract-metadata", () => {
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true })
     }
+  })
+
+  test("--cwd-filter still keeps Cursor sessions that have no cwd", async () => {
+    const { stdout, exitCode } = await runScript("extract-metadata.py", [
+      "--cwd-filter",
+      "/Users/test/Code/my-repo",
+      path.join(FIXTURES_DIR, "cursor-session.jsonl"),
+    ])
+    expect(exitCode).toBe(0)
+    const lines = parseJsonLines(stdout)
+    expect(lines.filter((l) => !l._meta).length).toBe(1)
+  })
+
+  test("names the parent of a Codex child rollout in parent_session", async () => {
+    const { stdout, exitCode } = await runScript("extract-metadata.py", [
+      path.join(FIXTURES_DIR, "codex-child-session.jsonl"),
+      path.join(FIXTURES_DIR, "codex-session.jsonl"),
+    ])
+    expect(exitCode).toBe(0)
+    const sessions = parseJsonLines(stdout).filter((l) => !l._meta)
+    const child = sessions.find((s) => s.session === "test-codex-child-1")
+    const plain = sessions.find((s) => s.session === "test-codex-session-1")
+    expect(child.parent_session).toBe("test-codex-session-1")
+    expect(plain).not.toHaveProperty("parent_session")
+  })
+
+  describe("multiple roots and ancestor-only sessions", () => {
+    const MAIN = "/Users/test/Code/my-repo"
+    const WORKTREE = "/Users/test/.worktrees/feature-x"
+
+    async function extractSessions(
+      sessions: { name: string; cwd: string; scrubRepoPaths?: boolean }[],
+      flags: string[]
+    ) {
+      const tempDir = await fs.promises.mkdtemp(
+        path.join(os.tmpdir(), "cwd-roots-")
+      )
+      try {
+        const fixture = await Bun.file(
+          path.join(FIXTURES_DIR, "claude-session.jsonl")
+        ).text()
+        const files: string[] = []
+        for (const s of sessions) {
+          let body = fixture
+          if (s.scrubRepoPaths) {
+            body = body.replaceAll(`${MAIN}/`, "/Users/test/scratch/")
+          }
+          body = body
+            .replace(`"cwd":"${MAIN}"`, `"cwd":"${s.cwd}"`)
+            .replace(
+              '"sessionId":"test-claude-session-1"',
+              `"sessionId":"${s.name}"`
+            )
+          const file = path.join(tempDir, `${s.name}.jsonl`)
+          await fs.promises.writeFile(file, body)
+          files.push(file)
+        }
+        const { stdout, exitCode } = await runScript("extract-metadata.py", [
+          ...flags,
+          ...files,
+        ])
+        expect(exitCode).toBe(0)
+        const lines = parseJsonLines(stdout)
+        return {
+          kept: lines.filter((l) => !l._meta).map((l) => l.session).sort(),
+          meta: lines.find((l) => l._meta),
+        }
+      } finally {
+        await fs.promises.rm(tempDir, { recursive: true, force: true })
+      }
+    }
+
+    test("repeated --cwd-filter keeps sessions under any root and drops a sibling repo", async () => {
+      const { kept, meta } = await extractSessions(
+        [
+          { name: "main", cwd: MAIN },
+          { name: "worktree", cwd: `${WORKTREE}/packages/app` },
+          { name: "sibling", cwd: "/Users/test/Code/my-repo-old" },
+        ],
+        ["--cwd-filter", MAIN, "--cwd-filter", WORKTREE]
+      )
+      expect(kept).toEqual(["main", "worktree"])
+      expect(meta.filtered_by_cwd).toBe(1)
+    })
+
+    test("--no-ancestor drops an ancestor-cwd session whose content never names the repo", async () => {
+      const session = { name: "home", cwd: "/Users/test", scrubRepoPaths: true }
+      const without = await extractSessions([session], ["--cwd-filter", MAIN])
+      expect(without.kept).toEqual(["home"])
+
+      const withFlag = await extractSessions(
+        [session],
+        ["--cwd-filter", MAIN, "--no-ancestor"]
+      )
+      expect(withFlag.kept).toEqual([])
+      expect(withFlag.meta.filtered_by_cwd).toBe(1)
+    })
+
+    test("--no-ancestor keeps an ancestor-cwd session that edits a file inside the repo", async () => {
+      const { kept } = await extractSessions(
+        [
+          { name: "home-edits-repo", cwd: "/Users/test" },
+          { name: "main", cwd: MAIN },
+        ],
+        ["--cwd-filter", MAIN, "--cwd-filter", WORKTREE, "--no-ancestor"]
+      )
+      expect(kept).toEqual(["home-edits-repo", "main"])
+    })
+
+    test("--no-ancestor matches a Windows repo path written with JSON-escaped backslashes and other casing", async () => {
+      const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ancestor-win-"))
+      try {
+        const rollout = (name: string, mentioned: string) =>
+          [
+            { timestamp: "2026-04-06T14:00:00.000Z", type: "session_meta", payload: { id: name, timestamp: "2026-04-06T14:00:00.000Z", cwd: "C:\\Users\\Test", originator: "codex_cli_rs", source: "cli" } },
+            { timestamp: "2026-04-06T14:00:02.000Z", type: "event_msg", payload: { type: "user_message", message: `fix ${mentioned}` } },
+          ].map((l) => JSON.stringify(l)).join("\n") + "\n"
+        const edits = path.join(tempDir, "edits.jsonl")
+        const elsewhere = path.join(tempDir, "elsewhere.jsonl")
+        await fs.promises.writeFile(edits, rollout("edits", "c:\\users\\test\\repo\\src\\main.py"))
+        await fs.promises.writeFile(elsewhere, rollout("elsewhere", "C:\\Users\\Test\\RepoOld\\src\\main.py"))
+        const { stdout, exitCode } = await runScript("extract-metadata.py", [
+          "--cwd-filter", "C:\\Users\\Test\\Repo", "--no-ancestor", edits, elsewhere,
+        ])
+        expect(exitCode).toBe(0)
+        const kept = parseJsonLines(stdout).filter((l) => !l._meta).map((l) => l.session)
+        expect(kept).toEqual(["edits"])
+      } finally {
+        await fs.promises.rm(tempDir, { recursive: true, force: true })
+      }
+    })
   })
 
   test("reports clean zero-file result for empty stdin", async () => {
@@ -750,6 +1042,17 @@ describe("extract-metadata", () => {
       }
     })
 
+    test("--keyword matches a Codex user turn recorded as an item_completed UserMessage", async () => {
+      const { stdout, exitCode } = await runScript("extract-metadata.py", [
+        "--keyword",
+        "invoice rounding",
+        path.join(FIXTURES_DIR, "codex-items-session.jsonl"),
+      ])
+      expect(exitCode).toBe(0)
+      const sessions = parseJsonLines(stdout).filter((l) => !l._meta)
+      expect(sessions[0].keyword_matches["invoice rounding"]).toBe(1)
+    })
+
     test("--cwd-filter is applied before keyword scan (skips full-file scan for filtered sessions)", async () => {
       // Codex discovery returns sessions across all repos, so --cwd-filter
       // must be evaluated before the expensive full-file keyword scan to
@@ -941,6 +1244,54 @@ describe("extract-skeleton", () => {
     expect(stdout).not.toContain("exec_command:")
   })
 
+  test("keeps a Codex correction repeated in a later turn, but not one turn logged twice", async () => {
+    const said = "No console.log in src, use the logger in src/log.js."
+    const ev = (ts: string, payload: object) => JSON.stringify({ timestamp: ts, type: "event_msg", payload })
+    const userItem = (turn: string, id: string) =>
+      ({ type: "item_completed", turn_id: turn, item: { type: "UserMessage", id, content: [{ type: "text", text: said }] } })
+    const lines = [
+      JSON.stringify({ timestamp: "2026-11-06T17:00:00.000Z", type: "session_meta", payload: { id: "repeat", cwd: "/x" } }),
+      ev("2026-11-06T17:00:01.000Z", { type: "task_started", turn_id: "t1" }),
+      ev("2026-11-06T17:00:02.000Z", { type: "user_message", message: said }),
+      ev("2026-11-06T17:00:02.100Z", userItem("t1", "u1")),
+      ev("2026-11-06T17:05:00.000Z", { type: "task_started", turn_id: "t2" }),
+      ev("2026-11-06T17:05:01.000Z", userItem("t2", "u2")),
+    ]
+    const { stdout } = await runScript("extract-skeleton.py", [], lines.join("\n"))
+    const meta = JSON.parse(stdout.trim().split("\n").at(-1)!)
+    expect(meta.user).toBe(2)
+  })
+
+  test("extracts Codex item_completed user turns, commands, edits, and MCP calls", async () => {
+    const fixture = await Bun.file(
+      path.join(FIXTURES_DIR, "codex-items-session.jsonl")
+    ).text()
+    const { stdout } = await runScript("extract-skeleton.py", [], fixture)
+    expect(stdout).toContain("[user] Fix the invoice rounding bug in the renderer")
+    expect(stdout).not.toContain("AGENTS.md instructions")
+    expect(stdout).toContain("exec cat src/render.js -> ok")
+    expect(stdout).toContain("npm run test:unit -> error(exit 1)")
+    expect(stdout).toContain("/Users/test/Code/my-repo/src/render.js")
+    expect(stdout).toContain("mcp tracker.get_issue")
+    const meta = JSON.parse(stdout.trim().split("\n").at(-1)!)
+    expect(meta.user).toBe(1)
+    expect(meta.tool).toBe(4)
+    expect(meta.warning).toBeUndefined()
+  })
+
+  test("warns when a long session yields no tool calls", async () => {
+    const lines = [
+      JSON.stringify({ timestamp: "2026-11-06T17:00:00.000Z", type: "session_meta", payload: { id: "fmt", cwd: "/x" } }),
+      ...Array.from({ length: 220 }, (_, i) =>
+        JSON.stringify({ timestamp: "2026-11-06T17:00:01.000Z", type: "event_msg", payload: { type: "future_tool_event", n: i } })
+      ),
+    ]
+    const { stdout } = await runScript("extract-skeleton.py", [], lines.join("\n"))
+    const meta = JSON.parse(stdout.trim().split("\n").at(-1)!)
+    expect(meta.tool).toBe(0)
+    expect(meta.warning).toContain("format may have changed")
+  })
+
   test("extracts Cursor messages and strips user_query tags", async () => {
     const fixture = await Bun.file(
       path.join(FIXTURES_DIR, "cursor-session.jsonl")
@@ -983,6 +1334,28 @@ describe("extract-skeleton", () => {
     expect(stdout).toContain("[tool] edit /Users/test/Code/my-repo/src/auth.ts -> error")
     expect(stdout).not.toContain("internal reasoning should not be extracted")
     expect(stdout).not.toContain("file contents here")
+  })
+
+  test("extracts omp user, assistant, and tool messages past the title slot", async () => {
+    const fixture = await Bun.file(
+      path.join(FIXTURES_DIR, "omp-session.jsonl")
+    ).text()
+    const { stdout, exitCode } = await runScript(
+      "extract-skeleton.py",
+      [],
+      fixture
+    )
+    expect(exitCode).toBe(0)
+    expect(stdout).toContain("[user] fix the auth bug in middleware")
+    expect(stdout).toContain("[assistant] Let me look at the auth middleware.")
+    expect(stdout).toContain("[assistant] Found the issue.")
+    expect(stdout).toContain("[user] also add a regression test for the expiry check")
+    expect(stdout).toContain("[tool] read /Users/test/Code/my-repo/src/auth.ts -> ok")
+    expect(stdout).toContain("[tool] edit /Users/test/Code/my-repo/src/auth.ts -> error")
+    expect(stdout).not.toContain("internal reasoning should not be extracted")
+    expect(stdout).not.toContain("file contents here")
+    const meta = JSON.parse(stdout.trim().split("\n").at(-1)!)
+    expect(meta.parse_errors).toBe(0)
   })
 
   test("extracts Pi bashExecution commands", async () => {
@@ -1330,6 +1703,19 @@ describe("extract-errors", () => {
     expect(stdout).toContain("exit=1")
   })
 
+  test("extracts Codex item_completed command and MCP failures", async () => {
+    const fixture = await Bun.file(
+      path.join(FIXTURES_DIR, "codex-items-session.jsonl")
+    ).text()
+    const { stdout, exitCode } = await runScript("extract-errors.py", [], fixture)
+    expect(exitCode).toBe(0)
+    expect(stdout).toContain("exit=1 cmd=npm run test:unit: npm error Missing script")
+    expect(stdout).toContain("mcp tracker.get_issue: issue not found")
+    expect(stdout).not.toContain("cat src/render.js")
+    const meta = JSON.parse(stdout.trim().split("\n").at(-1)!)
+    expect(meta.errors_found).toBe(2)
+  })
+
   test("Cursor produces no errors (tool results not logged)", async () => {
     const fixture = await Bun.file(
       path.join(FIXTURES_DIR, "cursor-session.jsonl")
@@ -1348,6 +1734,23 @@ describe("extract-errors", () => {
   test("extracts Pi tool result errors", async () => {
     const fixture = await Bun.file(
       path.join(FIXTURES_DIR, "pi-session.jsonl")
+    ).text()
+    const { stdout, exitCode } = await runScript(
+      "extract-errors.py",
+      [],
+      fixture
+    )
+    expect(exitCode).toBe(0)
+    expect(stdout).toContain("[error] tool=edit: String to replace not found")
+    const lines = stdout.trim().split("\n")
+    const meta = JSON.parse(lines[lines.length - 1])
+    expect(meta.errors_found).toBe(1)
+    expect(meta.parse_errors).toBe(0)
+  })
+
+  test("extracts omp tool result errors past the title slot", async () => {
+    const fixture = await Bun.file(
+      path.join(FIXTURES_DIR, "omp-session.jsonl")
     ).text()
     const { stdout, exitCode } = await runScript(
       "extract-errors.py",
@@ -1436,6 +1839,118 @@ describe("extract-errors", () => {
     expect(meta._meta).toBe(true)
     expect(meta.errors_found).toBeGreaterThan(0)
     expect(meta.parse_errors).toBe(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// UTF-8 session content under a non-UTF-8 locale (issue #1258)
+//
+// Session JSONL is UTF-8, but the scripts opened files and stdio in text mode
+// without an explicit encoding, so they fell back to the platform default
+// (cp1252 on Windows, ascii under a C locale) and crashed on emoji, smart
+// quotes, or box-drawing characters. Forcing a C locale reproduces the Windows
+// failure deterministically on Linux CI: file open() defaults to ascii/strict
+// (read and write both raise), while stdio uses surrogateescape.
+// ---------------------------------------------------------------------------
+describe("UTF-8 session content under a non-UTF-8 locale (#1258)", () => {
+  // PYTHONCOERCECLOCALE=0 stops Python promoting C -> C.UTF-8; PYTHONUTF8=0
+  // keeps UTF-8 mode off, so the interpreter actually honors the C locale.
+  const NON_UTF8_LOCALE = {
+    LC_ALL: "C",
+    LANG: "C",
+    LC_CTYPE: "C",
+    PYTHONUTF8: "0",
+    PYTHONCOERCECLOCALE: "0",
+  }
+  const NON_ASCII = 'rocket 🚀 “smart” ─ box'
+
+  test("extract-metadata.py reads a UTF-8 session file without crashing", async () => {
+    const base = await Bun.file(
+      path.join(FIXTURES_DIR, "claude-session.jsonl")
+    ).text()
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ce-utf8-meta-"))
+    const file = path.join(dir, "session.jsonl")
+    fs.writeFileSync(file, base.replace("auth bug", `auth bug ${NON_ASCII}`))
+    try {
+      const { stdout, stderr, exitCode } = await runScript(
+        "extract-metadata.py",
+        [file],
+        undefined,
+        NON_UTF8_LOCALE
+      )
+      expect(stderr).not.toContain("UnicodeDecodeError")
+      expect(exitCode).toBe(0)
+      const meta = parseJsonLines(stdout).find((l) => l._meta)
+      expect(meta.files_processed).toBe(1)
+      expect(meta.parse_errors).toBe(0)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("extract-skeleton.py --output round-trips UTF-8 content without crashing", async () => {
+    const base = await Bun.file(
+      path.join(FIXTURES_DIR, "claude-session.jsonl")
+    ).text()
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ce-utf8-skel-"))
+    const out = path.join(dir, "out.txt")
+    try {
+      const { stderr, exitCode } = await runScript(
+        "extract-skeleton.py",
+        ["--output", out],
+        base.replace("auth bug", `auth bug ${NON_ASCII}`),
+        NON_UTF8_LOCALE
+      )
+      expect(stderr).not.toContain("UnicodeEncodeError")
+      expect(exitCode).toBe(0)
+      // Written as real UTF-8, not surrogate-escaped mojibake.
+      expect(fs.readFileSync(out, "utf-8")).toContain(NON_ASCII)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("extract-errors.py --output round-trips UTF-8 content without crashing", async () => {
+    const session =
+      JSON.stringify({
+        type: "session",
+        version: 3,
+        id: "utf8-err",
+        timestamp: "2026-04-07T09:00:00.000Z",
+        cwd: "/Users/test/Code/my-repo",
+      }) +
+      "\n" +
+      JSON.stringify({
+        type: "message",
+        id: "b1",
+        parentId: null,
+        timestamp: "2026-04-07T09:02:00.000Z",
+        message: {
+          role: "bashExecution",
+          command: `bun test ${NON_ASCII}`,
+          output: "1 test failed",
+          exitCode: 1,
+          cancelled: false,
+          truncated: false,
+          timestamp: 1775542920000,
+        },
+      }) +
+      "\n"
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ce-utf8-err-"))
+    const out = path.join(dir, "out.txt")
+    try {
+      const { stderr, exitCode } = await runScript(
+        "extract-errors.py",
+        ["--output", out],
+        session,
+        NON_UTF8_LOCALE
+      )
+      expect(stderr).not.toContain("UnicodeEncodeError")
+      expect(exitCode).toBe(0)
+      expect(fs.readFileSync(out, "utf-8")).toContain(NON_ASCII)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 
@@ -1535,8 +2050,8 @@ describe("--output PATH mode", () => {
 // ---------------------------------------------------------------------------
 describe("auto-detection", () => {
   test("all supported platforms are auto-detected", async () => {
-    const fixtures = ["claude-session", "codex-session", "cursor-session", "pi-session"]
-    const expected = ["claude", "codex", "cursor", "pi"]
+    const fixtures = ["claude-session", "codex-session", "cursor-session", "pi-session", "omp-session"]
+    const expected = ["claude", "codex", "cursor", "pi", "omp"]
 
     for (let i = 0; i < fixtures.length; i++) {
       const fixturePath = path.join(FIXTURES_DIR, `${fixtures[i]}.jsonl`)
@@ -1570,7 +2085,12 @@ describe("discover-sessions", () => {
   ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
     const scriptPath = path.join(SCRIPTS_DIR, "discover-sessions.sh")
     const proc = Bun.spawn(["bash", scriptPath, ...args], {
-      env: { ...process.env, ...env },
+      env: {
+        ...process.env,
+        CLAUDE_CONFIG_DIR: "",
+        CODEX_HOME: "",
+        ...env,
+      },
       stdout: "pipe",
       stderr: "pipe",
     })
@@ -1581,8 +2101,13 @@ describe("discover-sessions", () => {
   }
 
   test("returns zero files for nonexistent repo without error", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "claude-home-"))
+    await fs.promises.mkdir(path.join(tempHome, ".claude/projects"), {
+      recursive: true,
+    })
     const { stdout, stderr, exitCode } = await runDiscover(
-      ["nonexistent-repo-xyz", "7", "--platform", "claude"]
+      ["nonexistent-repo-xyz", "7", "--platform", "claude"],
+      { HOME: tempHome }
     )
     expect(exitCode).toBe(0)
     expect(stderr).toBe("")
@@ -1660,35 +2185,36 @@ describe("discover-sessions", () => {
     expect(files).toEqual([sessionPath])
   })
 
-  test("--platform pi with --cwd discovers only the exact encoded CWD directory", async () => {
+  test("--platform pi with --cwd finds sessions started below the root, and the cwd filter drops a sibling repo", async () => {
     const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-home-"))
-    const sessionPath = path.join(
-      tempHome,
-      ".pi/agent/sessions/--Users-test-Code-my-repo--/2026-04-07T09-00-00-000Z_test.jsonl"
-    )
-    const siblingPath = path.join(
-      tempHome,
-      ".pi/agent/sessions/--Users-test-Code-my-repo-old--/2026-04-07T09-00-00-000Z_test.jsonl"
-    )
-    await writeFixture(sessionPath, "pi-session.jsonl")
-    await writeFixture(siblingPath, "pi-session.jsonl")
+    const fixture = fs.readFileSync(path.join(FIXTURES_DIR, "pi-session.jsonl"), "utf8")
+    const write = async (bucket: string, cwd: string) => {
+      const p = path.join(tempHome, ".pi/agent/sessions", bucket, "2026-04-07T09-00-00-000Z_test.jsonl")
+      await fs.promises.mkdir(path.dirname(p), { recursive: true })
+      await fs.promises.writeFile(p, fixture.replaceAll("/Users/test/Code/my-repo", cwd))
+      return p
+    }
+    const rootPath = await write("--Users-test-Code-my-repo--", "/Users/test/Code/my-repo")
+    const srcPath = await write("--Users-test-Code-my-repo-src--", "/Users/test/Code/my-repo/src")
+    const siblingPath = await write("--Users-test-Code-my-repo-old--", "/Users/test/Code/my-repo-old")
+    await write("--Users-test-Code-other--", "/Users/test/Code/other")
 
     const { stdout, stderr, exitCode } = await runDiscover(
-      [
-        "my-repo",
-        "7",
-        "--cwd",
-        "/Users/test/Code/my-repo",
-        "--platform",
-        "pi",
-      ],
+      ["my-repo", "7", "--cwd", "/Users/test/Code/my-repo", "--platform", "pi"],
       { HOME: tempHome }
     )
-
     expect(exitCode).toBe(0)
     expect(stderr).toBe("")
     const files = stdout.trim().split("\n").filter((l) => l.trim())
-    expect(files).toEqual([sessionPath])
+    expect([...files].sort()).toEqual([rootPath, siblingPath, srcPath].sort())
+
+    const extracted = await runScript("extract-metadata.py", [
+      "--cwd-filter",
+      "/Users/test/Code/my-repo",
+      ...files,
+    ])
+    const kept = parseJsonLines(extracted.stdout).filter((l) => !l._meta).map((l) => l.file)
+    expect(kept.sort()).toEqual([rootPath, srcPath].sort())
   })
 
   test("--cwd works without an explicit --platform flag", async () => {
@@ -1778,5 +2304,670 @@ describe("discover-sessions", () => {
     expect(stderr).toBe("")
     const files = stdout.trim().split("\n").filter((l) => l.trim())
     expect(files).toEqual([sessionPath])
+  })
+
+  test("--platform omp discovers raw legacy buckets via the raw basename glob", async () => {
+    // Raw-scheme buckets ("--<abs>--" here) keep the basename verbatim. A repo
+    // named "my repo" lands in "--Users-test-Code-my repo--", which the
+    // sanitized-basename glob never matches; the nonexistent --cwd means the
+    // exact raw probe cannot resolve, so only the raw glob can find it.
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const sessionPath = path.join(
+      tempHome,
+      ".omp/agent/sessions/--Users-test-Code-my repo--/2026-04-07T09-00-00-000Z_test.jsonl"
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      [
+        "my repo",
+        "7",
+        "--cwd",
+        "/Users/test/Code/my repo",
+        "--platform",
+        "omp",
+      ],
+      { HOME: tempHome }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([sessionPath])
+  })
+
+  test("--platform omp probes the exact raw bucket for --cwd and deduplicates", async () => {
+    // With a resolvable --cwd, the raw home-relative bucket "-Code-my repo" is
+    // hit by both the exact probe and the raw basename glob; the file must be
+    // emitted exactly once even under single-platform invocation.
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const repoDir = path.join(tempHome, "Code", "my repo")
+    await fs.promises.mkdir(repoDir, { recursive: true })
+    const sessionPath = path.join(
+      tempHome,
+      ".omp/agent/sessions/-Code-my repo/2026-04-07T09-00-00-000Z_test.jsonl"
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my repo", "7", "--cwd", repoDir, "--platform", "omp"],
+      { HOME: tempHome }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([sessionPath])
+  })
+
+  test("--platform cursor with two --cwd roots finds the project folder named for the second root", async () => {
+    // The second root's basename shares nothing with the repo name, so only
+    // the per-root basename match can find its project folder.
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-home-"))
+    const sessionPath = path.join(
+      tempHome,
+      ".cursor/projects/Users-test-Code-wt-side/agent-transcripts/test.jsonl"
+    )
+    await writeFixture(sessionPath, "cursor-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      [
+        "my-repo",
+        "7",
+        "--cwd",
+        "/Users/test/Code/my-repo",
+        "--cwd",
+        "/Users/test/Code/wt-side",
+        "--platform",
+        "cursor",
+      ],
+      { HOME: tempHome }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files.map((f) => path.normalize(f))).toEqual([sessionPath])
+  })
+
+  test("--platform omp with two --cwd roots probes the second root's raw bucket", async () => {
+    // "-Code-wt-side" does not contain the repo name, so the basename globs
+    // miss it and only the exact raw probe for the second root can find it.
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const mainDir = path.join(tempHome, "Code", "my-repo")
+    const worktreeDir = path.join(tempHome, "Code", "wt-side")
+    await fs.promises.mkdir(mainDir, { recursive: true })
+    await fs.promises.mkdir(worktreeDir, { recursive: true })
+    const sessionPath = path.join(
+      tempHome,
+      ".omp/agent/sessions/-Code-wt-side/2026-04-07T09-00-00-000Z_test.jsonl"
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my-repo", "7", "--cwd", mainDir, "--cwd", worktreeDir, "--platform", "omp"],
+      { HOME: tempHome }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([sessionPath])
+  })
+
+  test("--platform omp finds the second root's hashed bucket by that root's basename", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const sessionPath = path.join(
+      tempHome,
+      ".omp/agent/sessions/home-feature-x-abcdef/2026-04-07T09-00-00-000Z_test.jsonl"
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, exitCode } = await runDiscover(
+      ["my-repo", "7", "--cwd", path.join(tempHome, "Code", "my-repo"), "--cwd", path.join(tempHome, "Code", "feature-x"), "--platform", "omp"],
+      { HOME: tempHome }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stdout.trim().split("\n").filter((l) => l.trim())).toEqual([sessionPath])
+  })
+
+  test("--platform omp discovers sessions under hashed bucket directories", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const bucket =
+      "home-my-repo-9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    const sessionPath = path.join(
+      tempHome,
+      `.omp/agent/sessions/${bucket}/2026-04-07T09-00-00-000Z_test.jsonl`
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my-repo", "7", "--platform", "omp"],
+      { HOME: tempHome }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([sessionPath])
+  })
+
+  test("--platform omp discovers sessions under named-profile roots", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const bucket =
+      "home-my-repo-9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    const sessionPath = path.join(
+      tempHome,
+      `.omp/profiles/work/agent/sessions/${bucket}/2026-04-07T09-00-00-000Z_test.jsonl`
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my-repo", "7", "--platform", "omp"],
+      { HOME: tempHome }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([sessionPath])
+  })
+
+  test("--platform omp honors PI_CODING_AGENT_SESSION_DIR flat override", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const sessionBase = fs.mkdtempSync(path.join(os.tmpdir(), "omp-sessions-"))
+    const sessionPath = path.join(
+      sessionBase,
+      "2026-04-07T09-00-00-000Z_test.jsonl"
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      [
+        "my-repo",
+        "7",
+        "--cwd",
+        "/Users/test/Code/my-repo",
+        "--platform",
+        "omp",
+      ],
+      {
+        HOME: tempHome,
+        PI_CODING_AGENT_SESSION_DIR: sessionBase,
+      }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([sessionPath])
+  })
+
+  test("--platform omp honors PI_CODING_AGENT_DIR sessions subdirectory", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-agent-"))
+    const bucket =
+      "home-my-repo-9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    const sessionPath = path.join(
+      agentDir,
+      `sessions/${bucket}/2026-04-07T09-00-00-000Z_test.jsonl`
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my-repo", "7", "--platform", "omp"],
+      { HOME: tempHome, PI_CODING_AGENT_DIR: agentDir }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([sessionPath])
+  })
+
+  test("--platform omp restricts to omp dirs only", async () => {
+    const { stdout } = await runDiscover(
+      ["compound-engineering-plugin", "7", "--platform", "omp"]
+    )
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    for (const file of files) {
+      expect(file).toMatch(/\.omp\/|\/omp\/sessions\/|\/omp\/profiles\//)
+    }
+  })
+
+  test("--platform omp matches buckets whose basename omp sanitized", async () => {
+    // omp normalizes bucket basenames ([^a-zA-Z0-9._-]+ -> "-"), so a repo
+    // named "my repo" lands in a "home-my-repo-<hash>" bucket. The raw
+    // REPO_NAME glob would never match it.
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const bucket =
+      "home-my-repo-9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    const sessionPath = path.join(
+      tempHome,
+      `.omp/agent/sessions/${bucket}/2026-04-07T09-00-00-000Z_test.jsonl`
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my repo", "7", "--platform", "omp"],
+      { HOME: tempHome }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([sessionPath])
+  })
+
+  test("all-platform discovery deduplicates the shared PI_CODING_AGENT_SESSION_DIR override", async () => {
+    // Pi and omp both honor the flat session-dir override, so without
+    // deduplication each file is emitted twice (once per discoverer).
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const sessionBase = fs.mkdtempSync(path.join(os.tmpdir(), "omp-sessions-"))
+    const sessionPath = path.join(
+      sessionBase,
+      "2026-04-07T09-00-00-000Z_test.jsonl"
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my-repo", "7", "--cwd", "/Users/test/Code/my-repo"],
+      {
+        HOME: tempHome,
+        PI_CODING_AGENT_SESSION_DIR: sessionBase,
+      }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([sessionPath])
+  })
+
+  test("--platform omp discovers flattened XDG data-home sessions", async () => {
+    // omp getSessionsDir() redirects to $XDG_DATA_HOME/omp/sessions (no
+    // agent/ prefix) when XDG_DATA_HOME is set and that omp app root exists.
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const xdgHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-xdg-"))
+    const bucket =
+      "home-my-repo-9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    const sessionPath = path.join(
+      xdgHome,
+      `omp/sessions/${bucket}/2026-04-07T09-00-00-000Z_test.jsonl`
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my-repo", "7", "--platform", "omp"],
+      { HOME: tempHome, XDG_DATA_HOME: xdgHome }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([sessionPath])
+  })
+
+  test("--platform omp discovers flattened XDG named-profile sessions", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const xdgHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-xdg-"))
+    const bucket =
+      "home-my-repo-9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    const sessionPath = path.join(
+      xdgHome,
+      `omp/profiles/work/sessions/${bucket}/2026-04-07T09-00-00-000Z_test.jsonl`
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my-repo", "7", "--platform", "omp"],
+      { HOME: tempHome, XDG_DATA_HOME: xdgHome }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([sessionPath])
+  })
+
+  test("--platform omp does not treat ~/.local/share/omp as XDG without XDG_DATA_HOME", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const bucket =
+      "home-my-repo-9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    const sessionPath = path.join(
+      tempHome,
+      `.local/share/omp/sessions/${bucket}/2026-04-07T09-00-00-000Z_test.jsonl`
+    )
+    await writeFixture(sessionPath, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my-repo", "7", "--platform", "omp"],
+      { HOME: tempHome, XDG_DATA_HOME: "" }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([])
+  })
+
+  test("--platform omp ignores XDG roots when PI_CODING_AGENT_DIR is set", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-home-"))
+    const xdgHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-xdg-"))
+    const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-agent-"))
+    const bucket =
+      "home-my-repo-9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    const xdgSession = path.join(
+      xdgHome,
+      `omp/sessions/${bucket}/2026-04-07T09-00-00-000Z_xdg.jsonl`
+    )
+    const agentSession = path.join(
+      agentDir,
+      `sessions/${bucket}/2026-04-07T09-00-00-000Z_agent.jsonl`
+    )
+    await writeFixture(xdgSession, "omp-session.jsonl")
+    await writeFixture(agentSession, "omp-session.jsonl")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my-repo", "7", "--platform", "omp"],
+      {
+        HOME: tempHome,
+        XDG_DATA_HOME: xdgHome,
+        PI_CODING_AGENT_DIR: agentDir,
+      }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([agentSession])
+  })
+
+  async function writeClaudeSessionUnder(
+    configRoot: string,
+    projectDir: string,
+    name = "2026-04-07T09-00-00-000Z_test.jsonl"
+  ): Promise<string> {
+    const sessionPath = path.join(configRoot, "projects", projectDir, name)
+    await fs.promises.mkdir(path.dirname(sessionPath), { recursive: true })
+    await fs.promises.writeFile(sessionPath, "{}\n")
+    return sessionPath
+  }
+
+  async function writeClaudeSession(
+    home: string,
+    projectDir: string,
+    name = "2026-04-07T09-00-00-000Z_test.jsonl"
+  ): Promise<string> {
+    return writeClaudeSessionUnder(path.join(home, ".claude"), projectDir, name)
+  }
+
+  async function writeCodexSession(
+    sessionsRoot: string,
+    name = "2026-04-07T09-00-00-000Z_test.jsonl"
+  ): Promise<string> {
+    const sessionPath = path.join(sessionsRoot, name)
+    await fs.promises.mkdir(path.dirname(sessionPath), { recursive: true })
+    await fs.promises.writeFile(sessionPath, "{}\n")
+    return sessionPath
+  }
+
+  test("--platform claude honors CLAUDE_CONFIG_DIR over ~/.claude", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "claude-home-"))
+    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-config-"))
+    const relocated = await writeClaudeSessionUnder(configDir, "-relocated")
+    const ignored = await writeClaudeSession(tempHome, "-default-home")
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my-repo", "7", "--platform", "claude"],
+      { HOME: tempHome, CLAUDE_CONFIG_DIR: configDir }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([relocated])
+    expect(files).not.toContain(ignored)
+  })
+
+  test("--platform codex honors CODEX_HOME over ~/.codex and still scans ~/.agents/sessions", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-home-"))
+    const profileHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-profile-"))
+    const relocated = await writeCodexSession(
+      path.join(profileHome, "sessions")
+    )
+    const ignored = await writeCodexSession(
+      path.join(tempHome, ".codex/sessions")
+    )
+    const agents = await writeCodexSession(
+      path.join(tempHome, ".agents/sessions")
+    )
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      ["my-repo", "7", "--platform", "codex"],
+      { HOME: tempHome, CODEX_HOME: profileHome }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim()).sort()
+    expect(files).toEqual([agents, relocated].sort())
+    expect(files).not.toContain(ignored)
+  })
+
+  test("--platform claude lists every recent jsonl under ~/.claude/projects", async () => {
+    // Folder names are an undocumented encoder of session CWD. Discovery
+    // lists them all; extract-metadata.py --cwd-filter attributes by the
+    // recorded cwd, including parent-started sessions whose folder has no
+    // repo basename.
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "claude-home-"))
+    const parentSession = await writeClaudeSession(tempHome, "-Users-test-Code")
+    const rootSession = await writeClaudeSession(
+      tempHome,
+      "-Users-test-Code-my-repo"
+    )
+    const siblingSession = await writeClaudeSession(
+      tempHome,
+      "-Users-test-Other"
+    )
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      [
+        "my-repo",
+        "7",
+        "--cwd",
+        "/Users/test/Code/my-repo",
+        "--platform",
+        "claude",
+      ],
+      { HOME: tempHome }
+    )
+
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim()).sort()
+    expect(files).toEqual(
+      [parentSession, rootSession, siblingSession].sort()
+    )
+  })
+
+  test("--platform claude listing does not depend on --cwd or repo name", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "claude-home-"))
+    const parentSession = await writeClaudeSession(tempHome, "-Users-test-Code")
+    const namedSession = await writeClaudeSession(
+      tempHome,
+      "-somewhere-else-my-repo"
+    )
+
+    const withCwd = await runDiscover(
+      [
+        "my-repo",
+        "7",
+        "--cwd",
+        "/Users/test/Code/my-repo",
+        "--platform",
+        "claude",
+      ],
+      { HOME: tempHome }
+    )
+    const withoutCwd = await runDiscover(
+      ["unrelated-name", "7", "--platform", "claude"],
+      { HOME: tempHome }
+    )
+
+    expect(withCwd.exitCode).toBe(0)
+    expect(withoutCwd.exitCode).toBe(0)
+    expect(withCwd.stderr).toBe("")
+    expect(withoutCwd.stderr).toBe("")
+    const expected = [parentSession, namedSession].sort()
+    expect(
+      withCwd.stdout.trim().split("\n").filter((l) => l.trim()).sort()
+    ).toEqual(expected)
+    expect(
+      withoutCwd.stdout.trim().split("\n").filter((l) => l.trim()).sort()
+    ).toEqual(expected)
+  })
+
+  test("discover then extract keeps parent-cwd Claude sessions and drops siblings", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "claude-home-"))
+    const fixture = await Bun.file(
+      path.join(FIXTURES_DIR, "claude-session.jsonl")
+    ).text()
+    const writeSession = async (dir: string, cwd: string, name: string) => {
+      const sessionPath = path.join(
+        tempHome,
+        ".claude/projects",
+        dir,
+        `${name}.jsonl`
+      )
+      await fs.promises.mkdir(path.dirname(sessionPath), { recursive: true })
+      await fs.promises.writeFile(
+        sessionPath,
+        fixture
+          .replace('"cwd":"/Users/test/Code/my-repo"', `"cwd":"${cwd}"`)
+          .replace(
+            '"sessionId":"test-claude-session-1"',
+            `"sessionId":"${name}"`
+          )
+      )
+      return sessionPath
+    }
+    const parentPath = await writeSession(
+      "-Users-test-Code",
+      "/Users/test/Code",
+      "parent"
+    )
+    const rootPath = await writeSession(
+      "-Users-test-Code-my-repo",
+      "/Users/test/Code/my-repo",
+      "root"
+    )
+    await writeSession(
+      "-Users-test-Code-my-repo-old",
+      "/Users/test/Code/my-repo-old",
+      "sibling"
+    )
+
+    const discovered = await runDiscover(
+      ["my-repo", "7", "--platform", "claude"],
+      { HOME: tempHome }
+    )
+    expect(discovered.exitCode).toBe(0)
+    const files = discovered.stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files.length).toBe(3)
+
+    const extracted = await runScript("extract-metadata.py", [
+      "--cwd-filter",
+      "/Users/test/Code/my-repo",
+      ...files,
+    ])
+    expect(extracted.exitCode).toBe(0)
+    const lines = parseJsonLines(extracted.stdout)
+    const sessions = lines.filter((l) => !l._meta)
+    expect(sessions.map((s) => s.session).sort()).toEqual(["parent", "root"])
+    expect(sessions.map((s) => s.file).sort()).toEqual(
+      [parentPath, rootPath].sort()
+    )
+    expect(lines.find((l) => l._meta).filtered_by_cwd).toBe(1)
+  })
+
+  test("--include-subagents adds Claude subagent transcripts that name their parent", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "claude-home-"))
+    const parentId = "11111111-2222-3333-4444-555555555555"
+    const projectDir = path.join(tempHome, ".claude/projects/-Users-test-Code-my-repo")
+    const parentPath = path.join(projectDir, `${parentId}.jsonl`)
+    const subagentPaths = ["agent-a1b2c3.jsonl", "agent-d4e5f6.jsonl"].map(
+      (name) => path.join(projectDir, parentId, "subagents", name)
+    )
+    await writeFixture(parentPath, "claude-session.jsonl")
+    for (const p of subagentPaths) {
+      await writeFixture(p, "claude-subagent-session.jsonl")
+    }
+
+    const plain = await runDiscover(["my-repo", "7", "--platform", "claude"], {
+      HOME: tempHome,
+    })
+    expect(plain.exitCode).toBe(0)
+    expect(plain.stdout.trim().split("\n").filter((l) => l.trim())).toEqual([
+      parentPath,
+    ])
+
+    const withSubagents = await runDiscover(
+      ["my-repo", "7", "--platform", "claude", "--include-subagents"],
+      { HOME: tempHome }
+    )
+    expect(withSubagents.exitCode).toBe(0)
+    expect(withSubagents.stderr).toBe("")
+    const files = withSubagents.stdout.trim().split("\n").filter((l) => l.trim())
+    expect([...files].sort()).toEqual([parentPath, ...subagentPaths].sort())
+
+    const extracted = await runScript("extract-metadata.py", files)
+    const sessions = parseJsonLines(extracted.stdout).filter((l) => !l._meta)
+    const byFile = new Map(sessions.map((s) => [s.file, s]))
+    expect(byFile.get(parentPath)).not.toHaveProperty("parent_session")
+    for (const p of subagentPaths) {
+      expect(byFile.get(p).parent_session).toBe(parentId)
+    }
+  })
+
+  test("repeated --cwd finds a Pi session recorded under a linked worktree without the repo name", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-home-"))
+    const mainPath = path.join(
+      tempHome,
+      ".pi/agent/sessions/--Users-test-Code-my-repo--/2026-04-07T09-00-00-000Z_main.jsonl"
+    )
+    const worktreePath = path.join(
+      tempHome,
+      ".pi/agent/sessions/--Users-test-.worktrees-feature-x--/2026-04-07T09-00-00-000Z_wt.jsonl"
+    )
+    await writeFixture(mainPath, "pi-session.jsonl")
+    await writeFixture(worktreePath, "pi-session.jsonl")
+
+    const single = await runDiscover(
+      ["my-repo", "7", "--cwd", "/Users/test/Code/my-repo", "--platform", "pi"],
+      { HOME: tempHome }
+    )
+    expect(single.stdout.trim().split("\n").filter((l) => l.trim())).toEqual([
+      mainPath,
+    ])
+
+    const { stdout, stderr, exitCode } = await runDiscover(
+      [
+        "my-repo",
+        "7",
+        "--cwd",
+        "/Users/test/Code/my-repo",
+        "--cwd",
+        "/Users/test/.worktrees/feature-x",
+        "--platform",
+        "pi",
+      ],
+      { HOME: tempHome }
+    )
+    expect(exitCode).toBe(0)
+    expect(stderr).toBe("")
+    const files = stdout.trim().split("\n").filter((l) => l.trim())
+    expect(files).toEqual([mainPath, worktreePath])
   })
 })

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract error signals from a Claude Code, Codex, Cursor, or Pi JSONL session file.
+"""Extract error signals from a Claude Code, Codex, Cursor, Pi, or oh-my-pi (omp) JSONL session file.
 
 Usage:
   cat <session.jsonl> | python3 extract-errors.py
@@ -29,6 +29,11 @@ parser.add_argument(
     help="Write extracted errors to PATH instead of stdout. Stdout receives a one-line _meta status.",
 )
 args = parser.parse_args()
+
+# Session logs are UTF-8; force UTF-8 I/O so Windows' cp1252 default can't crash
+# on non-Latin-1 content like emoji, smart quotes, or box-drawing (#1258).
+sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 _original_stdout = sys.stdout
 if args.output:
@@ -61,10 +66,32 @@ def handle_claude(obj):
                     stats["errors_found"] += 1
 
 
+def _codex_item_error(item):
+    if not isinstance(item, dict) or item.get("type") not in ("CommandExecution", "McpToolCall"):
+        return None
+    code = item.get("exit_code")
+    if not ((isinstance(code, int) and code != 0) or item.get("status") == "failed"):
+        return None
+    if item.get("type") == "McpToolCall":
+        detail = item.get("error") or item.get("result") or ""
+        return f"mcp {item.get('server', '')}.{item.get('tool', '')}: {summarize_error(detail)}"
+    command = item.get("command")
+    cmd_str = command[-1] if isinstance(command, list) and command else command
+    cmd_str = cmd_str if isinstance(cmd_str, str) else ""
+    return f"exit={code} cmd={cmd_str[:120]}: {summarize_error(item.get('aggregated_output', ''))}"
+
+
 def handle_codex(obj):
     if obj.get("type") == "event_msg":
         p = obj.get("payload", {})
-        if p.get("type") == "exec_command_end":
+        if p.get("type") == "item_completed":
+            summary = _codex_item_error(p.get("item"))
+            if summary:
+                ts = obj.get("timestamp", "")[:19]
+                print(f"[{ts}] [error] {summary}")
+                print("---")
+                stats["errors_found"] += 1
+        elif p.get("type") == "exec_command_end":
             output = p.get("aggregated_output", "")
             stderr = p.get("stderr", "")
             command = p.get("command", [])
@@ -158,6 +185,9 @@ def _pi_context_objects(objects):
 
 
 def handle_pi(obj):
+    # omp's physical type:'title' slot line returns here like any non-message
+    # entry. type:'title_change' entries are a different pi entry type — they
+    # return the same way; do not conflate the two when filtering.
     if obj.get("type") != "message":
         return
     msg = obj.get("message", {})
@@ -198,6 +228,9 @@ def handle_pi(obj):
 # Auto-detect platform from first few lines, then process all
 detected = None
 buffer = []
+# omp files physically begin with a fixed-width type:'title' slot line before
+# the pi-shaped type:'session' header; bare pi files start with the header.
+seen_title_slot = False
 
 for line in sys.stdin:
     line = line.strip()
@@ -210,7 +243,9 @@ for line in sys.stdin:
         try:
             obj = json.loads(line)
             if obj.get("type") == "session" and "cwd" in obj:
-                detected = "pi"
+                detected = "omp" if seen_title_slot else "pi"
+            elif obj.get("type") == "title" and len(buffer) == 1:
+                seen_title_slot = True
             elif obj.get("type") in ("user", "assistant"):
                 detected = "claude"
             elif obj.get("type") in ("session_meta", "turn_context", "response_item", "event_msg"):
@@ -224,7 +259,7 @@ for line in sys.stdin:
 def handle_noop(obj):
     pass
 
-handlers = {"claude": handle_claude, "codex": handle_codex, "cursor": handle_noop, "pi": handle_pi}
+handlers = {"claude": handle_claude, "codex": handle_codex, "cursor": handle_noop, "pi": handle_pi, "omp": handle_pi}
 handler = handlers.get(detected, handle_noop)
 
 objects = []
@@ -234,7 +269,7 @@ for line in buffer:
     except (json.JSONDecodeError, KeyError):
         stats["parse_errors"] += 1
 
-if detected == "pi":
+if detected in ("pi", "omp"):
     objects = _pi_context_objects(objects)
 
 for obj in objects:
@@ -248,7 +283,7 @@ print(json.dumps({"_meta": True, **stats}))
 if args.output:
     body = sys.stdout.getvalue()
     sys.stdout = _original_stdout
-    with open(args.output, "w") as f:
+    with open(args.output, "w", encoding="utf-8") as f:
         f.write(body)
     bytes_written = os.path.getsize(args.output)
     print(json.dumps({"_meta": True, "wrote": args.output, "bytes": bytes_written, **stats}))

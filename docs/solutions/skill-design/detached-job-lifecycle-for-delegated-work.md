@@ -19,7 +19,7 @@ tags: [detached-jobs, process-lifecycle, cross-harness, tool-call-timeout, setsi
 
 ## Context
 
-Several skills in this plugin delegate real work to external CLIs via bundled scripts — the cross-model peer reviews in ce-doc-review and ce-code-review are the current examples. Their contract makes one shell tool call launch the script and await its exit: both `skills/ce-doc-review/references/cross-model-review.md` (line 78) and `skills/ce-code-review/references/cross-model-review.md` (line 71) instruct the orchestrator to set the Bash tool timeout high enough to cover the script's hard cap and await completion. The scripts self-bound conscientiously — `CROSS_MODEL_IDLE_SECS` defaults to 180s of byte-growth idle detection on the streaming codex route and `CROSS_MODEL_HARD_SECS` defaults to 600s (`skills/ce-doc-review/scripts/cross-model-doc-review.sh:330-331`, `skills/ce-code-review/scripts/cross-model-adversarial-review.sh:247-248`), and both `trap '' HUP` to survive a departing parent shell (`cross-model-doc-review.sh:72`, `cross-model-adversarial-review.sh:59`).
+Several skills in this plugin delegate real work to external CLIs via bundled scripts — the cross-model peer reviews in ce-doc-review and ce-code-review are the current examples. Their original contract made one shell tool call launch the script and await its exit. The current references instead use `peer-job-runner.py` to start a detached job, perform local review work, and return through bounded `wait` calls. The workers still self-bound and ignore HUP, but those are inner protections rather than a substitute for detachment.
 
 None of that helps when the harness enforces its own ceiling on tool-call duration. A ~2-minute class of limits exists on some hosts, and when it fires, the harness kills the supervising shell itself — the script's internal timeouts, traps, and cleanup logic never get a say. Because these passes are deliberately non-blocking (any failure means no output file, which reads as "the pass didn't run"), the result is a silent no-op: the orchestrator proceeds, the user sees a review with one reviewer quietly missing, and nothing flags that a limit was hit.
 
@@ -34,33 +34,35 @@ Never let one tool call span a delegate's runtime. Split the lifecycle so every 
 2. **DURABLE STATE.** The job directory is the source of truth, under the stable scratch root:
 
    ```
-   /tmp/compound-engineering/<skill>/<run-id>/jobs/<job-id>/
-     status      # exactly one word: running | done | failed | timeout
+   /tmp/compound-engineering-<effective-uid>/<skill>/<run-id>/jobs/<job-id>/
+     status      # terminal only: done | failed | timeout | died-without-result;
+                 # absence means running
      pid         # detached worker's pid
      out.log     # raw delegate stream (also the liveness signal)
      meta.json   # job identity: run id, lens/provider or work unit,
                  # input digest (e.g. base SHA), started timestamp
-     result.json # published ATOMICALLY (write tmp, validate/normalize,
-                 # rename) only after the output passed validation
+     <result>    # path declared in meta.json; published ATOMICALLY only after
+                 # the output passed validation
    ```
 
-3. **SUPERVISE.** A watchdog runs *inside* the detached process, not in the orchestrator: liveness is `out.log` byte growth; an idle window with no growth reaps the delegate; a hard cap reaps it regardless. Reaping kills the whole process tree — TERM, a grace period, then KILL; when a process-group kill is unavailable, walk the tree deepest-first so children die before their parents can respawn or orphan them.
+3. **SUPERVISE.** A watchdog runs *inside* the detached process, not in the orchestrator. The worker heartbeat makes outer `out.log` growth a worker-liveness signal; a separate peer log supplies route progress only where that CLI actually streams. Idle and hard limits reap the delegate as their own signals permit. Reaping kills the whole process tree — TERM, a grace period, then KILL; when a process-group kill is unavailable, walk the tree deepest-first so children die before their parents can respawn or orphan them.
 
-4. **POLL.** The orchestrator checks `status` with sub-second reads interleaved between its other work, and reads `result.json` only once the status word is terminal. No foreground sleep loops.
+4. **WAIT.** The orchestrator checks once after its other work, then uses bounded `wait` slices until the job is terminal or the aggregate deadline is spent. It does not interleave foreground polling turns or shell no-ops. The result is read only after the runner reports a usable terminal state.
 
-5. **DEADLINE OWNERSHIP.** The detached worker owns the per-job idle and hard limits. The caller owns a separate aggregate deadline that is shorter than or equal to the worker's hard cap, and when it passes, the caller proceeds without the job. An additive, non-blocking pass must never be able to become an unbounded wait.
+5. **DEADLINE OWNERSHIP — one knob, strictly nested windows.** The detached worker owns the per-job idle and hard limits; the caller owns a separate aggregate deadline; the runner supervisor owns the outermost window. All of them derive from **one** env knob at dispatch (`CROSS_MODEL_HARD_SECS` for the cross-model peers) and nest strictly outward: worker hard cap < caller aggregate deadline < runner supervisor cap. When the aggregate deadline passes, the caller proceeds without the job, so an additive pass can never become an unbounded wait.
+
+   Two corollaries, each of which has shipped as a bug:
+
+   - **Never hardcode a derived window.** A literal in prose survives a knob change, and the tightest window then silently reaps a *healthy* peer — the worst outcome, because the peer's full spend is already paid and the loss is invisible in the output. The runner derives its own supervisor hard window from ambient `CROSS_MODEL_HARD_SECS` (`max(1230, knob + 30)`; explicit `CE_PEER_HARD_SECS` still wins for ce-work / elevation). The caller's aggregate deadline (`knob + 10`) is still printed at dispatch — never invent a shorter total wait.
+   - **Do not bound the caller's *total* waiting below the deadline.** A single bounded `wait` slice sized to the idle window cannot reach an aggregate deadline several times its length; the caller must repeat slices until terminal or the deadline is spent. Widening the budget is worthless if the waiting side still stops early.
+
+   Earlier revisions of this rule required the aggregate deadline to be **shorter than or equal to** the worker's hard cap. That inverted ordering is what let the caller reap a still-productive worker before its own backstop fired; the outward nesting above supersedes it. `tests/skills/cross-model-peer-budget.test.ts` and the runner unit fixture (`HardDefaultFromCrossModel`) are the mechanical guards — the class recurred under prose-only derivation (#1267 / #1271).
 
 6. **SINGLE TERMINAL RECORD.** Exactly one authoritative terminal state, written atomically after the worker classifies the outcome. Never two files (e.g. a status word AND a separate exit-code file) that a crash can leave disagreeing.
 
 7. **NO PROMPTS.** Nothing in the detached path may ask a question. The worker has no terminal and no user; every input is resolved before detach (headless/CI posture throughout).
 
-The detach itself must create a new session, because plain `nohup` is not sufficient (see the spike below). macOS ships no `setsid(1)` utility, so use a POSIX::setsid double-fork:
-
-```bash
-perl -e 'use POSIX qw(setsid); exit if fork; setsid(); exit if fork; open(STDIN,"<","/dev/null"); open(STDOUT,">","/dev/null"); open(STDERR,">>","/dev/null"); exec "/bin/bash","-c",$ARGV[0];' "$CMD"
-```
-
-This double-forks, calls `setsid()` between the forks (new session, no controlling terminal, reparented to init), redirects all three standard streams away from the tool call's pipes, and execs the worker. The launching tool call can then return immediately.
+The detach itself must create a new session, because plain `nohup` is not sufficient (see the spike below). `peer-job-runner.py` does this in `detach_supervisor`: a double fork with `os.setsid()` between the forks (new session, no controlling terminal, reparented to init), all three standard streams on `/dev/null`, and the launching call returning once the supervisor acknowledges its pid file. macOS ships no `setsid(1)` utility, which is why the detach lives in the runner rather than in a shell one-liner.
 
 ## Why This Matters
 
@@ -103,17 +105,14 @@ Interpretation: those harness shell tools reap the tool call's process group on 
 
 Caveats stated plainly: codex was tested with its sandbox disabled (`danger-full-access`); default-sandboxed codex may behave differently and needs its own verification. cursor-agent was tested under its default shell tool.
 
-**The launch snippet** (new-session detach, works on all three tested hosts; macOS has no `setsid(1)`, hence perl):
-
-```bash
-CMD='bash /path/to/worker.sh --job-dir /tmp/compound-engineering/<skill>/<run-id>/jobs/<job-id>'
-perl -e 'use POSIX qw(setsid); exit if fork; setsid(); exit if fork; open(STDIN,"<","/dev/null"); open(STDOUT,">","/dev/null"); open(STDERR,">>","/dev/null"); exec "/bin/bash","-c",$ARGV[0];' "$CMD"
-```
+The spike used a perl `POSIX::setsid` double-fork; the shipped equivalent is `detach_supervisor` in `peer-job-runner.py`, with a separate Windows path (`detach_supervisor_windows`).
 
 ## Related
 
+- `docs/solutions/skill-design/anti-poll-scope-and-async-subagent-dispatch.md` — scopes this doc's anti-poll rule. The POLL step's "no foreground sleep loops" and the anti-pattern row target *detached* bash/CLI delegate polling (this doc's subject), **not** harness-managed subagent dispatch (Claude Code `Agent`, Codex `spawn_agent`), which returns on its own tool call with no poll loop. Read it before applying the POLL rule to a skill that fans out subagents, so the ban isn't misread as forbidding concurrent subagent dispatch.
 - `docs/solutions/skill-design/requested-vs-verified-model-identity.md` — sibling pattern: the `meta.json` job identity and atomically published result are the natural home for its `model_requested` / `model_actual` receipt fields.
 - `docs/solutions/skill-design/cross-harness-cross-model-tool-invocation.md` — documented the empirical precursor on a single host (Codex reaping nohup'd children when the tool call ends); this doc widens that finding to 2 of 3 tested hosts and supplies the survival mechanism.
 - `docs/solutions/skill-design/watch-loops-need-a-blocked-external-terminal-state.md` — sibling pattern for supervising long-running external work: terminal-state taxonomy and bounded waits.
 - `docs/solutions/skill-design/portable-agent-skill-authoring.md` — the canonical cross-harness authoring guide; this pattern is its "verify per-harness behavior empirically" principle applied to shell-tool process lifecycle.
-- Issues #1115 (Grok host support for the ce-code-review cross-model pass) and #878 (verified cross-model delegation) — open work that this lifecycle underpins.
+- `docs/solutions/skill-design/dispatch-script-failure-degrade-outcome-not-boundary.md` — refines this doc's deadline-ownership rule: when the dispatch *script itself* crashes before any job exists (vs a per-job route failure), the caller first attempts bounded same-route hand-recovery rather than proceeding-without on the first error.
+- Issue #1115 (Grok host support for the ce-code-review cross-model pass) is complete; issue #878 (verified cross-model delegation) remains open work that this lifecycle underpins.

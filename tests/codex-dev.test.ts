@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { promises as fs } from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -20,6 +20,8 @@ import {
   type CommandRunner,
   type InstalledPlugin,
 } from "../src/dev/codex-dev"
+
+setDefaultTimeout(20_000)
 
 const tempRoots: string[] = []
 
@@ -95,7 +97,7 @@ function plugin(pluginId: string, options: Partial<InstalledPlugin> = {}): Insta
     version: "3.19.0",
     installed: true,
     enabled: true,
-    source: { source: "git", url: "https://github.com/EveryInc/compound-engineering-plugin.git" },
+    source: { source: "local", path: "/tmp/compound-engineering-plugin" },
     marketplaceSource: {
       sourceType: "git",
       source: "https://github.com/EveryInc/compound-engineering-plugin.git",
@@ -111,6 +113,7 @@ class StatefulCodexRunner implements CommandRunner {
   failAdd = false
   failRemove: string | null = null
   beforeFailedRemove?: () => Promise<void>
+  afterRemove?: (pluginId: string) => Promise<void>
 
   constructor(plugins: InstalledPlugin[] = [], marketplaces: typeof officialMarketplace[] = []) {
     this.plugins = [...plugins]
@@ -133,6 +136,7 @@ class StatefulCodexRunner implements CommandRunner {
         return { exitCode: 1, stdout: "", stderr: "remove failed" }
       }
       this.plugins = this.plugins.filter((entry) => entry.pluginId !== args[2])
+      await this.afterRemove?.(args[2]!)
       return { exitCode: 0, stdout: "{}", stderr: "" }
     }
     if (joined === "plugin marketplace add EveryInc/compound-engineering-plugin --json") {
@@ -275,7 +279,7 @@ describe("Codex local skill collection", () => {
     expect(await fs.readFile(collectionPath, "utf8")).toBe("raced-in user content\n")
   })
 
-  test("preserves a valid-link replacement created after the original link was inspected", async () => {
+  test.each(["valid", "broken"] as const)("preserves a replacement after a %s link was inspected", async (kind) => {
     const root = await makeTempRoot("codex-dev-valid-race-")
     const collectionPath = path.join(root, "skills", "compound-engineering-local")
     const originalTarget = path.join(root, "original", "skills")
@@ -283,7 +287,7 @@ describe("Codex local skill collection", () => {
     const racedTarget = path.join(root, "raced", "skills")
     await fs.mkdir(path.dirname(collectionPath), { recursive: true })
     await Promise.all([
-      fs.mkdir(originalTarget, { recursive: true }),
+      ...(kind === "valid" ? [fs.mkdir(originalTarget, { recursive: true })] : []),
       fs.mkdir(desiredTarget, { recursive: true }),
       fs.mkdir(racedTarget, { recursive: true }),
     ])
@@ -294,7 +298,7 @@ describe("Codex local skill collection", () => {
 
     await expect(
       replaceManagedCollectionLink(collectionPath, desiredTarget, {
-        kind: "valid",
+        kind,
         target: inspectedTarget,
       }),
     ).rejects.toThrow("changed since it was inspected")
@@ -439,6 +443,93 @@ describe("Codex development installation transitions", () => {
     return resolveCodexDevContext(repo, testEnv(home, codexHome), new BunCommandRunner())
   }
 
+  test.each(["local", "refresh"])("%s recovers a deleted worktree in the selected Codex home", async (command) => {
+    const context = await makeContext()
+    const linked = path.join(path.dirname(context.repoRoot), "deleted worktree")
+    await runGit(context.repoRoot, ["worktree", "add", "-b", "temporary", linked])
+    const linkedContext = await resolveCodexDevContext(linked, context.env)
+    await activateLocalCollection(linkedContext)
+    const staleTarget = await fs.readlink(context.collectionPath)
+    await runGit(context.repoRoot, ["worktree", "remove", linked])
+    expect(await inspectLocalCollection(context)).toEqual({ kind: "broken", target: staleTarget })
+
+    const otherLink = path.join(context.codexHome, "skills", "unmanaged")
+    await fs.symlink(staleTarget, otherLink)
+    const defaultCollection = path.join(context.env.HOME!, ".codex", "skills", "compound-engineering-local")
+    await fs.mkdir(path.dirname(defaultCollection), { recursive: true })
+    await fs.writeFile(defaultCollection, "other profile")
+    const output: string[] = []
+    const runner = new StatefulCodexRunner([plugin("compound-engineering@personal")])
+
+    expect(await runCodexDevCommand(command, context.repoRoot, context.env, runner, (line) => output.push(line))).toBe(0)
+    expect(await fs.realpath(context.collectionPath)).toBe(await fs.realpath(context.skillsRoot))
+    expect(output).toContain(`Recovered stale local skills link: ${staleTarget} -> ${await fs.realpath(context.skillsRoot)}`)
+    expect(runner.plugins).toHaveLength(0)
+    expect(await fs.readlink(otherLink)).toBe(staleTarget)
+    expect(await fs.readFile(defaultCollection, "utf8")).toBe("other profile")
+  })
+
+  test.each(["file", "directory", "unrelated link"])("local mode protects a %s at the managed path", async (kind) => {
+    const context = await makeContext()
+    await fs.mkdir(path.dirname(context.collectionPath), { recursive: true })
+    if (kind === "file") await fs.writeFile(context.collectionPath, "user content")
+    else if (kind === "directory") await fs.mkdir(context.collectionPath)
+    else await fs.symlink(context.codexHome, context.collectionPath)
+    const before = await fs.lstat(context.collectionPath)
+    const runner = new StatefulCodexRunner([plugin("compound-engineering@personal")])
+
+    await expect(switchToLocal(context, runner)).rejects.toThrow("refusing to overwrite")
+    expect((await fs.lstat(context.collectionPath)).ino).toBe(before.ino)
+    expect(runner.calls).toEqual([])
+  })
+
+  test.each([false, true])("failed recovery preserves the prior dangling link or concurrent replacement (race: %s)", async (race) => {
+    const context = await makeContext()
+    await fs.mkdir(path.dirname(context.collectionPath), { recursive: true })
+    const staleTarget = "../../deleted worktree/skills"
+    await fs.symlink(staleTarget, context.collectionPath)
+    const runner = new StatefulCodexRunner([plugin("compound-engineering@personal")])
+    runner.failRemove = "compound-engineering@personal"
+    runner.beforeFailedRemove = async () => {
+      expect(await fs.realpath(context.collectionPath)).toBe(await fs.realpath(context.skillsRoot))
+      if (race) {
+        await fs.unlink(context.collectionPath)
+        await fs.writeFile(context.collectionPath, "concurrent content")
+      }
+    }
+
+    await expect(switchToLocal(context, runner)).rejects.toThrow(race ? "changed since it was inspected" : "remove failed")
+    if (race) expect(await fs.readFile(context.collectionPath, "utf8")).toBe("concurrent content")
+    else expect(await inspectLocalCollection(context)).toEqual({ kind: "broken", target: staleTarget })
+  })
+
+  test("remote and remove continue refusing dangling links", async () => {
+    const context = await makeContext()
+    await fs.mkdir(path.dirname(context.collectionPath), { recursive: true })
+    const target = "../../deleted/skills"
+    await fs.symlink(target, context.collectionPath)
+
+    await expect(switchToRemote(context, new StatefulCodexRunner())).rejects.toThrow("broken")
+    await expect(removeCodexDevInstallation(context, new StatefulCodexRunner())).rejects.toThrow("broken")
+    expect(await fs.readlink(context.collectionPath)).toBe(target)
+  })
+
+  test.each(["file", "unrelated link", "dangling link"])(
+    "remove refuses a %s at the managed path before uninstalling any plugin",
+    async (kind) => {
+      const context = await makeContext()
+      await fs.mkdir(path.dirname(context.collectionPath), { recursive: true })
+      if (kind === "file") await fs.writeFile(context.collectionPath, "user content")
+      else if (kind === "unrelated link") await fs.symlink(context.codexHome, context.collectionPath)
+      else await fs.symlink("../../deleted/skills", context.collectionPath)
+      const runner = new StatefulCodexRunner([plugin("compound-engineering@personal")])
+
+      await expect(removeCodexDevInstallation(context, runner)).rejects.toThrow("refusing to remove")
+      expect(runner.plugins).toHaveLength(1)
+      expect(runner.calls).toEqual([])
+    },
+  )
+
   test("local mode removes every installed CE plugin variant and verifies the live worktree link", async () => {
     const context = await makeContext()
     const runner = new StatefulCodexRunner([
@@ -460,7 +551,44 @@ describe("Codex development installation transitions", () => {
     ])
   })
 
-  test("remote mode installs and verifies the official Git plugin before unlinking local skills", async () => {
+  test("status reports mixed mode when Codex config enables an unlisted official plugin", async () => {
+    const context = await makeContext()
+    await activateLocalCollection(context)
+    await fs.writeFile(
+      path.join(context.codexHome, "config.toml"),
+      '[plugins."compound-engineering@compound-engineering-plugin"]\nenabled = true\n',
+    )
+
+    expect((await inspectCodexDevStatus(context, new StatefulCodexRunner())).mode).toBe("mixed")
+  })
+
+  test("local mode removes an official plugin enabled in config but omitted from plugin list", async () => {
+    const context = await makeContext()
+    const configPath = path.join(context.codexHome, "config.toml")
+    await fs.writeFile(
+      configPath,
+      '[plugins."compound-engineering@compound-engineering-plugin"]\nenabled = true\n',
+    )
+    const runner = new StatefulCodexRunner()
+    runner.afterRemove = async (pluginId) => {
+      if (pluginId === "compound-engineering@compound-engineering-plugin") {
+        await fs.writeFile(configPath, "")
+      }
+    }
+
+    const status = await switchToLocal(context, runner)
+
+    expect(status.mode).toBe("local")
+    expect(runner.calls).toContainEqual([
+      "codex",
+      "plugin",
+      "remove",
+      "compound-engineering@compound-engineering-plugin",
+      "--json",
+    ])
+  })
+
+  test("remote mode installs and verifies the official marketplace plugin before unlinking local skills", async () => {
     const context = await makeContext()
     await activateLocalCollection(context)
     const runner = new StatefulCodexRunner([], [officialMarketplace])
@@ -480,6 +608,20 @@ describe("Codex development installation transitions", () => {
       "compound-engineering-plugin",
       "--json",
     ])
+  })
+
+  test("status accepts an existing Git-source install during the marketplace migration", async () => {
+    const context = await makeContext()
+    const runner = new StatefulCodexRunner([
+      plugin("compound-engineering@compound-engineering-plugin", {
+        source: {
+          source: "git",
+          url: "https://github.com/EveryInc/compound-engineering-plugin.git",
+        },
+      }),
+    ])
+
+    expect((await inspectCodexDevStatus(context, runner)).mode).toBe("remote")
   })
 
   test("keeps local skills active if the remote install fails", async () => {
@@ -584,17 +726,19 @@ describe("Codex developer workflow contracts", () => {
     expect(packageJson.scripts["codex:dev"]).toBe("bun run scripts/codex-dev.ts")
   })
 
-  test("README and agent instructions expose every supported mode", async () => {
+  test("developer docs and agent instructions expose every supported mode", async () => {
     const root = path.join(import.meta.dir, "..")
-    const [readme, agents] = await Promise.all([
-      fs.readFile(path.join(root, "README.md"), "utf8"),
+    const [devDocs, agents] = await Promise.all([
+      fs.readFile(path.join(root, "docs", "development.md"), "utf8"),
       fs.readFile(path.join(root, "AGENTS.md"), "utf8"),
     ])
     for (const command of ["local", "refresh", "status", "remote", "remove"]) {
-      expect(readme).toContain(`bun run codex:dev -- ${command}`)
+      expect(devDocs).toContain(`bun run codex:dev -- ${command}`)
     }
     expect(agents).toContain("bun run codex:dev -- local")
     expect(agents).toContain("$CODEX_HOME/skills/compound-engineering-local")
+    expect(devDocs).toContain("cached copy of this checkout")
+    expect(devDocs).not.toContain("points Compound Engineering back to the public Git repository")
   })
 
   test("refuses an unrelated symlink at the managed collection path", async () => {

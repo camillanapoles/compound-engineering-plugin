@@ -41,8 +41,15 @@ type DevinPluginManifest = {
   description?: string
 }
 
-type AntigravityManifest = {
+type RootPluginManifest = {
   version: string
+}
+
+type AntigravityPluginManifest = {
+  name: string
+  version: string
+  description?: string
+  logo?: string
 }
 
 type MarketplaceManifest = {
@@ -96,6 +103,21 @@ type GrokMarketplaceManifest = {
       url?: string
       path?: string
     }
+  }>
+}
+
+// omp (oh-my-pi) marketplace catalog. Same shape as the Claude catalog, but
+// the plugin entry carries a `version` because omp's update checker skips
+// version-less catalog entries. There is no omp plugin.json — the plugin
+// manifest is the existing `package.json` `pi` field.
+type OmpMarketplaceManifest = {
+  name?: string
+  owner?: { name?: string }
+  plugins: Array<{
+    name: string
+    version?: string
+    description?: string
+    source?: string
   }>
 }
 
@@ -247,7 +269,8 @@ export async function syncReleaseMetadata(options: SyncOptions = {}): Promise<Me
   const compoundPackagePath = path.join(root, "package.json")
   const compoundClaudePath = path.join(root, ".claude-plugin", "plugin.json")
   const compoundCursorPath = path.join(root, ".cursor-plugin", "plugin.json")
-  const compoundAntigravityPath = path.join(root, "plugin.json")
+  const compoundRootPluginPath = path.join(root, "plugin.json")
+  const compoundAntigravityPath = path.join(root, ".antigravity-plugin", "plugin.json")
   const compoundKimiPath = path.join(root, ".kimi-plugin", "plugin.json")
   const compoundDevinPath = path.join(root, ".devin-plugin", "plugin.json")
   const marketplaceClaudePath = path.join(root, ".claude-plugin", "marketplace.json")
@@ -292,18 +315,18 @@ export async function syncReleaseMetadata(options: SyncOptions = {}): Promise<Me
   updates.push({ path: compoundCursorPath, changed })
   if (write && changed) await writeJson(compoundCursorPath, compoundCursor)
 
-  // Antigravity bundle version sync is detect-only. release-please owns the
+  // Root plugin.json version sync is detect-only. release-please owns the
   // write via extra-files, same as the Codex native plugin manifest.
   try {
-    const compoundAntigravity = await readJson<AntigravityManifest>(compoundAntigravityPath)
+    const compoundRootPlugin = await readJson<RootPluginManifest>(compoundRootPluginPath)
     updates.push({
-      path: compoundAntigravityPath,
-      changed: compoundAntigravity.version !== expectedCompoundVersion,
+      path: compoundRootPluginPath,
+      changed: compoundRootPlugin.version !== expectedCompoundVersion,
     })
   } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      errors.push(`${compoundAntigravityPath} is missing but ${compoundClaudePath} exists. Antigravity plugin.json parity required.`)
-      updates.push({ path: compoundAntigravityPath, changed: false })
+      errors.push(`${compoundRootPluginPath} is missing but ${compoundClaudePath} exists. Root plugin.json parity required.`)
+      updates.push({ path: compoundRootPluginPath, changed: false })
     } else {
       throw err
     }
@@ -424,10 +447,14 @@ export async function syncReleaseMetadata(options: SyncOptions = {}): Promise<Me
         `${marketplaceCodexPath}: plugin list [${codexNames.join(", ")}] does not match ${marketplaceClaudePath} [${claudeNames.join(", ")}]`,
       )
     }
+    // Codex materialises non-local ("url"/"git"/"npm") sources only on install, so
+    // it blanks the plugin's skills/hooks/apps/MCP in the `/plugins` preview (#1226).
+    // The plugin is co-located in this repo, so its source must be local.
     for (const plugin of marketplaceCodex.plugins) {
-      if (plugin.source?.source === "local" && plugin.source.path === "./") {
+      const codexSourceType = plugin.source?.source
+      if (codexSourceType !== undefined && codexSourceType !== "local") {
         errors.push(
-          `${marketplaceCodexPath}: plugin "${plugin.name}" uses source.path "./"; Codex does not enumerate marketplace entries that point back at the marketplace root. Use a plugin subdirectory path or a Git URL source.`,
+          `${marketplaceCodexPath}: plugin "${plugin.name}" uses a "${codexSourceType}" source; Codex materialises non-local sources only on install, so the /plugins preview lists no skills, hooks, apps, or MCP servers (issue #1226). Use a co-located "local" source.`,
         )
       }
     }
@@ -584,6 +611,57 @@ export async function syncReleaseMetadata(options: SyncOptions = {}): Promise<Me
     }
   }
 
+  // omp marketplace catalog. oh-my-pi reads `.omp-plugin/marketplace.json`
+  // first and falls back to `.claude-plugin/marketplace.json` only when it is
+  // absent, and its `checkForUpdates()` skips catalog entries without a
+  // plugin-entry `version` — so unlike the other native catalogs this one
+  // carries a release-owned plugin version. release-please owns the version
+  // write via the root component's extra-files (`$.plugins[0].version`), so
+  // drift is detect-only here; description sync stays write-enabled, same as
+  // the Claude/Cursor catalogs.
+  const marketplaceOmpPath = path.join(root, ".omp-plugin", "marketplace.json")
+  try {
+    const marketplaceOmp = await readJson<OmpMarketplaceManifest>(marketplaceOmpPath)
+    const claudeNames = [...marketplaceClaude.plugins.map((p) => p.name)].sort()
+    const ompNames = [...marketplaceOmp.plugins.map((p) => p.name)].sort()
+    if (claudeNames.join("|") !== ompNames.join("|")) {
+      errors.push(
+        `${marketplaceOmpPath}: plugin list [${ompNames.join(", ")}] does not match ${marketplaceClaudePath} [${claudeNames.join(", ")}]`,
+      )
+    }
+    let ompChanged = false
+    for (const plugin of marketplaceOmp.plugins) {
+      if (plugin.name !== "compound-engineering") continue
+      if (plugin.version === undefined) {
+        errors.push(
+          `${marketplaceOmpPath}: plugin "${plugin.name}" is missing required field "version". omp's update checker skips version-less catalog entries, so the plugin would never upgrade.`,
+        )
+      } else if (plugin.version !== compoundClaude.version) {
+        ompChanged = true
+      }
+      if (plugin.description !== compoundMarketplaceDescription) {
+        plugin.description = compoundMarketplaceDescription
+        ompChanged = true
+      }
+      // omp resolves string sources inside the marketplace root; the plugin
+      // is co-located with the catalog, so the source must be "./".
+      if (plugin.source !== "./") {
+        errors.push(
+          `${marketplaceOmpPath}: plugin "${plugin.name}" uses source ${JSON.stringify(plugin.source)}. The plugin is co-located with the catalog, so the source must be "./".`,
+        )
+      }
+    }
+    updates.push({ path: marketplaceOmpPath, changed: ompChanged })
+    if (write && ompChanged) await writeJson(marketplaceOmpPath, marketplaceOmp)
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      errors.push(`${marketplaceOmpPath} is missing but ${marketplaceClaudePath} exists. omp marketplace parity required.`)
+      updates.push({ path: marketplaceOmpPath, changed: false })
+    } else {
+      throw err
+    }
+  }
+
   // Devin manifest. Devin CLI installs the repo natively from
   // `.devin-plugin/plugin.json` plus the root `skills/` directory. The manifest
   // schema has no `skills` path field and Devin has no marketplace catalog, so
@@ -618,6 +696,55 @@ export async function syncReleaseMetadata(options: SyncOptions = {}): Promise<Me
     }
     updates.push({ path: compoundDevinPath, changed: devinChanged })
     if (write && devinChanged) await writeJson(compoundDevinPath, devin)
+  }
+
+  // Antigravity manifest. Antigravity prefers `.antigravity-plugin/plugin.json`
+  // over root `plugin.json` in multi-tool repos and loads root `skills/` by
+  // convention. Version sync is detect-only — release-please owns the write via
+  // extra-files. Missing manifest short-circuits with one unchanged entry.
+  let antigravity: AntigravityPluginManifest | undefined
+  try {
+    antigravity = await readJson<AntigravityPluginManifest>(compoundAntigravityPath)
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      errors.push(`${compoundAntigravityPath} is missing but ${compoundClaudePath} exists. Antigravity manifest parity required.`)
+      updates.push({ path: compoundAntigravityPath, changed: false })
+    } else {
+      throw err
+    }
+  }
+
+  if (antigravity) {
+    if (antigravity.name !== "compound-engineering") {
+      errors.push(`${compoundAntigravityPath}: name "${antigravity.name}" does not match expected "compound-engineering"`)
+    }
+
+    if (antigravity.logo !== undefined) {
+      const logoPath = path.resolve(root, antigravity.logo)
+      try {
+        const stat = await fs.stat(logoPath)
+        if (!stat.isFile()) {
+          errors.push(`${compoundAntigravityPath} declares logo: "${antigravity.logo}" but ${logoPath} is not a file`)
+        }
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          errors.push(`${compoundAntigravityPath} declares logo: "${antigravity.logo}" but ${logoPath} does not exist`)
+        } else {
+          throw err
+        }
+      }
+    }
+
+    let antigravityChanged = false
+    if (antigravity.version !== compoundClaude.version) {
+      antigravityChanged = true
+    }
+    if (compoundClaude.description !== undefined && antigravity.description !== compoundClaude.description) {
+      antigravity.description = compoundClaude.description
+      antigravityChanged = true
+    }
+    updates.push({ path: compoundAntigravityPath, changed: antigravityChanged })
+    if (write && antigravityChanged) await writeJson(compoundAntigravityPath, antigravity)
   }
 
   return { updates, errors }

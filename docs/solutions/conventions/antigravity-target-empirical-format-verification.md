@@ -18,8 +18,9 @@ tags: [antigravity, agy, new-target, plugin-format, empirical-verification, conv
 
 ## Context
 
-Adding a new converter Target (see [adding-converter-target-providers.md](../adding-converter-target-providers.md)
-for the structural 6-phase checklist) assumes you know the target's plugin format: its
+Adding a new converter Target (see "Adding a target provider" in
+[always-on-agents-md.md](../developer-experience/always-on-agents-md.md) for the structural checklist,
+and [adding-converter-target-providers.md](../adding-converter-target-providers.md) for past pitfalls) assumes you know the target's plugin format: its
 manifest schema, directory layout, MCP/hook config shape, and install command. The usual
 source for that is the platform's documentation.
 
@@ -52,8 +53,7 @@ The probing loop that worked for `agy` v1.0.10:
    `{ "url": ... }` produced `must have either command or serverUrl` — definitively resolving
    `serverUrl` over `url`/`httpUrl`, which docs and agents had guessed wrong.
 4. **`install` then `list --json`, then `uninstall`** to learn the install model and storage
-   without leaving residue: `agy plugin install <dir>` requires a **local directory** (no
-   install-from-URL), and installed plugins live in an internal registry
+   without leaving residue. The original probe found `agy plugin install <dir>` as local-directory-only; later CLI versions accept a Git URL (`agy plugin install https://github.com/EveryInc/compound-engineering-plugin`). Re-run the probe when bumping the CLI — do not freeze the first install-source finding. Installed plugins live in an internal registry
    (`agy plugin list --json` shows `source ∈ {antigravity, gemini-cli, claude}`), not a
    readable `plugins/` tree.
 5. **Mine the binary and its bundled assets** for what probing can't surface
@@ -97,7 +97,7 @@ by every later converter change.
 | Question | Docs/agent guess | Probe result |
 | --- | --- | --- |
 | Remote MCP field | `url` / `httpUrl` | **`serverUrl`** (validator: "must have either command or serverUrl") |
-| Install source | repo URL | **local directory** with a root `plugin.json` (`agy plugin install <dir>`) |
+| Install source | repo URL (then thought unsupported) | **Git URL and local directory** (`agy plugin install <url\|dir>`). The first probe recorded local-dir only; current CLI and README document URL install. |
 | Commands | a command primitive | **converted to skills on install** |
 | Interactive tool | `ask_user` | **`ask_question`** (confirmed in live use; absent from binary strings) |
 | Minimal manifest | unknown | **`{ name, version }`** |
@@ -106,13 +106,15 @@ by every later converter change.
 `url` to `serverUrl`, and `src/targets/antigravity.ts` emits the verified bundle layout. The
 spec drove these mappings; the docs could not have.
 
-**Packaging consequence — committed `.agy/` bundle with a symlink:** because `agy plugin install`
-resolves component dirs relative to the `plugin.json` location, this plugin ships a committed
-`.agy/` directory holding `plugin.json` plus a `skills -> ../skills` symlink (verified:
-`agy plugin validate ./.agy` processes all skills through the symlink). This keeps the repo root
-uncluttered while reusing the canonical root `skills/` rather than duplicating it — and lets users
-`git clone … && agy plugin install ./compound-engineering-plugin/.agy`. (See also the per-platform
-choices in [native-plugin-install-strategy.md](../integrations/native-plugin-install-strategy.md).)
+**Packaging consequence — root manifest plus a symlinked `.agy/` bundle:** `agy plugin install`
+resolves component dirs relative to the `plugin.json` location. The repo root carries `plugin.json`
+and `skills/`, so a remote Git install works without a clone step. The committed `.agy/` directory
+holds only symlinks (`plugin.json -> ../plugin.json`, `skills -> ../skills`) for explicit local
+`agy plugin install ./compound-engineering-plugin/.agy` installs, reusing the canonical root
+`skills/` rather than duplicating it (verified: `agy plugin validate ./.agy` processes all skills
+through the symlink). The current install layout is in
+[docs/specs/antigravity.md](../../specs/antigravity.md) under "Install model". (See also the
+per-platform choices in [native-plugin-install-strategy.md](../integrations/native-plugin-install-strategy.md).)
 
 Related: GitHub issue #911 (Transition to Antigravity CLI); plan
 `docs/plans/2026-06-22-001-feat-antigravity-target-remove-gemini-plan.md`.
