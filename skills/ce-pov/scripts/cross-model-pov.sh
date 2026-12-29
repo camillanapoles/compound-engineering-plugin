@@ -100,11 +100,11 @@ M_GROK="grok-4.7"              # grok CLI  (reasoning_effort=xhigh)
 # so grok-cursor runs at high/fast and composer at its fast tier.
 M_GROK_CURSOR="grok-4.7[context=256k,reasoning_effort=high,fast=true]"
 M_COMPOSER="composer-2.5[fast=true]"
-# Antigravity offers only the models the account is entitled to. Argon is
-# preferred; an account without it falls back once to Flash before any prompt,
+# Antigravity offers only the models the account is entitled to. Neon is
+# preferred; an account without it falls back once to Helium before any prompt,
 # and the non-final retry reuses whichever model was selected.
-M_ANTIGRAVITY="gemini-4-argon"            # antigravity (thinking_level=high)
-M_ANTIGRAVITY_FALLBACK="gemini-3.8-flash"
+M_ANTIGRAVITY="gemini-4-neon"             # antigravity (thinking_level=high)
+M_ANTIGRAVITY_FALLBACK="gemini-helium"
 ANTIGRAVITY_MODEL=""   # set by the fallback; empty requests M_ANTIGRAVITY
 
 route_model() {   # <route> -> the M_* constant that route requests
@@ -174,7 +174,7 @@ route_available() {
 # Every route reaches its agent through acpx, which speaks the Agent Client
 # Protocol and prints the JSON-RPC stream, so one parser covers every CLI.
 # The calling worker supplies route_available, route_model, and log.
-ACPX_VERSION="0.25.0"
+ACPX_VERSION="0.27.4"
 # 0.18.0 fixes approve-reads allowing ambiguous destructive permission requests.
 ACPX_MIN_VERSION="0.18.0"
 ACPX_UNAVAILABLE=""   # pre-egress reason; ACPX_SCOPE says whether every route shares it
@@ -447,7 +447,7 @@ acpx_antigravity_signin_reason() {
 }
 
 # Choose the single pre-egress fallback model when Antigravity reports that
-# M_ANTIGRAVITY (gemini-4-argon) is not advertised. Keeps M_ANTIGRAVITY_FALLBACK
+# M_ANTIGRAVITY (gemini-4-neon) is not advertised. Keeps M_ANTIGRAVITY_FALLBACK
 # whenever the runtime advertises it (or reports no list), and otherwise picks
 # the highest-tier advertised non-orchestrator gemini-* model.
 acpx_antigravity_fallback_model() {   # <stream-log> <preferred-fallback>
@@ -464,7 +464,7 @@ acpx_antigravity_fallback_model() {   # <stream-log> <preferred-fallback>
       ] | map(select((type == "string") and startswith("gemini-"))) | unique) as $avail |
       if ($avail | length) == 0 or ($avail | index($pref)) != null then $pref
       else
-        (["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"] |
+        (["gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen"] |
           map(select(. as $m | ($avail | index($m)) != null)) | first) //
         ($avail | map(select(contains("orchestrator") | not)) | first) //
         ($avail | first) // $pref
@@ -492,8 +492,13 @@ acpx_reply_evidence() {   # <stream-log>
     | if length > 300 then .[0:147] + " ... " + .[-147:] else . end' "$1" 2>/dev/null
 }
 
+# The ids --model accepts. acpx reads the model config option first and the older
+# availableModels list only without it; Antigravity suffixes the latter with an effort.
 acpx_advertised_models() {   # <stream-log>
-  jq -nrR '[inputs | fromjson? | .result.models.availableModels[]?.modelId | sub("\\[.*$"; "")]
+  jq -nrR '[inputs | fromjson? | .result] as $r
+    | [$r[] | .configOptions[]? | select(.id == "model") | .options[]? | .value? // empty] as $accepted
+    | (if ($accepted | length) > 0 then $accepted else [$r[] | .models.availableModels[]?.modelId] end)
+    | map(sub("\\[.*$"; ""))
     | reduce .[] as $m ([]; if any(.[]; . == $m) then . else . + [$m] end)
     | join(", ") | if length > 300 then .[0:296] + " ..." else . end' "$1" 2>/dev/null
 }
@@ -819,6 +824,11 @@ fi
 if [ "$FIXED_ROUTE" = codex ]; then
   printf '\nYour sandbox is read-only and no approval is available: never request escalated or out-of-sandbox permissions (for example to launch a browser, use the network, or write outside the repository). Any permission request ends this review with no result. When a check needs more access than the sandbox gives, reason from the source instead and name the unrun check in reasoning.\n' >> "$PROMPT_FILE"
 fi
+# Antigravity ends the turn with an empty reply when a shell command is refused,
+# and its usual first step is `git status`.
+if [ "$FIXED_ROUTE" = antigravity ]; then
+  printf '\nNo shell is available and no approval is possible: never run a shell command, git included. A refused command ends this review with no result. Use only your file reading and search tools, and when a check needs a command, reason from the source instead and name the unrun check in reasoning.\n' >> "$PROMPT_FILE"
+fi
 
 # --- run machinery -----------------------------------------------------------
 # Every route streams the ACP session, so the idle cap is the liveness guard and
@@ -1143,7 +1153,7 @@ run_fixed_route() {
   ROUTE_STARTED_AT="$(date +%s)"
   PRE_EGRESS=""
   attempt_route "$provider" "$FIXED_ROUTE"
-  # A configured model is exact; only the editorial Argon request falls back.
+  # A configured model is exact; only the editorial Neon request falls back.
   if [ "$FIXED_ROUTE" = antigravity ] && [ "$(route_model antigravity)" = "$M_ANTIGRAVITY" ] &&
      [ "${CROSS_MODEL_MODEL_OVERRIDE_TARGET:-}" != antigravity ]; then
     case "$PRE_EGRESS" in

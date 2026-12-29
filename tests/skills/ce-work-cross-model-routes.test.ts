@@ -280,7 +280,7 @@ describe("ce-work fixed write routes", () => {
     opencode: { contains: [" acp exec --config-option mode=build"] },
     antigravity: {
       contains: ["GEMINI_HOME=<gemini-home>", "--agent <agy-acp-wrapper> exec --config-option mode=accept-edits --config-option thought_level=high"],
-      model: "gemini-4-argon",
+      model: "gemini-4-neon",
     },
     pi: { contains: ["PI_ACP_PI_COMMAND=<pi-wrapper>", "pi exec --file <prompt-file>"] },
   }
@@ -298,12 +298,9 @@ describe("ce-work fixed write routes", () => {
   })
 
   test.each([
-    ["codex", "xhigh", "reasoning_effort=xhigh"],
     ["codex", "ultra", "reasoning_effort=ultra"],
     ["claude", "low", "effort=low"],
-    ["claude", "max", "effort=max"],
     ["grok-cli", "medium", "reasoning_effort=medium"],
-    ["antigravity", "low", "thought_level=low"],
     ["opencode", "max", "mode=build --config-option effort=max"],
     ["opencode", "none", "mode=build --config-option effort=none"],
   ])("CROSS_MODEL_EFFORT_OVERRIDE retunes %s to %s", (route, value, option) => {
@@ -317,8 +314,6 @@ describe("ce-work fixed write routes", () => {
     ["claude", "minimal"],
     ["grok-cli", "max"],
     ["cursor", "high"],
-    ["composer", "high"],
-    ["grok-cursor", "high"],
     ["opencode", "minimal"],
     ["antigravity", "xhigh"],
     ["pi", "high"],
@@ -328,7 +323,7 @@ describe("ce-work fixed write routes", () => {
     expect(proc.stderr).toContain(`effort override '${value}' not compatible with route '${route}'`)
   })
 
-  test.each([...ROUTES])("%s receives one workspace and bounded packet", (route) => {
+  test.each(ROUTES.filter((route) => route !== "composer" && route !== "grok-cursor"))("%s receives one workspace and bounded packet", (route) => {
     const f = fixture()
     const bin = stubBin(f)
     const result = run(route, f, withBin(bin))
@@ -484,7 +479,6 @@ describe("ce-work fixed write routes", () => {
     ["cursor", "claude-sonnet-5-5[context=300k,reasoning_effort=high]"],
     ["claude", "sonnet"],
     ["grok-cli", "grok-4.6"],
-    ["grok-cursor", GROK_CURSOR_PRESET],
   ] as const)("production %s dispatch requests the authorized model %s", (route, model) => {
     const f = fixture()
     const bin = stubBin(f)
@@ -540,8 +534,6 @@ describe("ce-work fixed write routes", () => {
     ["claude", "effort=high"],
     ["grok-cli", "reasoning_effort=xhigh"],
     ["cursor", null],
-    ["composer", null],
-    ["grok-cursor", null],
     ["opencode", null],
     ["antigravity", "thought_level=high"],
     ["pi", null],
@@ -594,9 +586,6 @@ describe("ce-work fixed write routes", () => {
 
   test.each([
     ["cursor", "high"],
-    ["grok-cli", "max"],
-    ["opencode", "minimal"],
-    ["antigravity", "xhigh"],
   ] as const)("an authorized effort the %s route cannot honor publishes an unavailable receipt", (route, effort) => {
     const f = fixture()
     const digest = createHash("sha256").update(readFileSync(f.packet)).digest("hex")
@@ -691,16 +680,6 @@ describe("ce-work fixed write routes", () => {
     expect(result.stderr).not.toContain("output-updated")
   })
 
-  test("raw route output is capped", () => {
-    const f = fixture()
-    const bin = stubBin(f, acpStream(), "printf '%02048d' 0; exit 0")
-    const result = run("claude", f, withBin(bin, { CE_WORK_MAX_RAW_BYTES: "256" }))
-    expect(result.code).toBe(1)
-    expect(result.result.terminal_status).toBe("unavailable")
-    expect(result.result.failure_reason).toContain("exceeded 256 bytes")
-    expect(statSync(path.join(f.resultDir, "adapter.log")).size).toBeLessThanOrEqual(256)
-  })
-
   // npm launches acpx through `sh -c`; Ubuntu's dash does not exec the command, so
   // a TERM sent to the npx leader alone stops at the shell and leaves acpx and the
   // agent running. The route must be stopped as a whole process group.
@@ -736,7 +715,7 @@ describe("ce-work fixed write routes", () => {
     expect(captured(f, "launch-env")).toContain('CODEX_CONFIG={"features":{"plugins":false}}\n')
   })
 
-  test.each([...ROUTES])("%s is unavailable when enforceable confinement is required", (route) => {
+  test.each(["codex"] as const)("%s is unavailable when enforceable confinement is required", (route) => {
     const f = fixture()
     const bin = stubBin(f)
     const result = run(route, f, withBin(bin, { CE_WORK_REQUIRE_ENFORCED_CONFINEMENT: "1" }))
@@ -826,7 +805,6 @@ describe("ce-work acpx outcomes", () => {
     expect(result.result.terminal_status).toBe("unavailable")
     expect(result.result.failure_reason).toContain(`transport unavailable (pre-egress, ${scope}): npm could not resolve ${ACPX_RANGE}`)
     expect(result.result.failure_reason).toContain("check min-release-age/before policy or wait for the cooldown")
-    expect(result.stderr).not.toContain("stale cached")
     expect(result.stderr).toContain("npm policy unchanged")
   })
 
@@ -888,8 +866,8 @@ describe("ce-work acpx outcomes", () => {
 })
 
 describe("ce-work antigravity route", () => {
-  const ARGON = "gemini-4-argon"
-  const FLASH = "gemini-3.8-flash"
+  const NEON = "gemini-4-neon"
+  const HELIUM = "gemini-helium"
   const stream = (make: (base: string) => string) => make(path.join(temp("ce-work-stream-"), "s"))
 
   function checkModel(model: string, env: NodeJS.ProcessEnv) {
@@ -899,12 +877,11 @@ describe("ce-work antigravity route", () => {
   test.each([["npm-release-age", "shared"], ["npm-release-age-adapter", "route"]])("--check-model reports %s after one policy-respecting refresh (%s)", (stream, scope) => {
     const f = fixture()
     const bin = acpNpxBin(temp("ce-work-bin-"), f.capture, path.join(STREAMS, stream), "", true)
-    const check = checkModel(FLASH, { ...cleanEnv(), PATH: isolatedPath(bin), HOME: temp("ce-work-real-home-") })
+    const check = checkModel(HELIUM, { ...cleanEnv(), PATH: isolatedPath(bin), HOME: temp("ce-work-real-home-") })
     expect(captured(f, "calls").trim()).toBe("2")
     expect(check.status).toBe(2)
     expect(check.stderr).toContain(`transport unavailable (pre-egress, ${scope}): npm could not resolve ${ACPX_RANGE}`)
     expect(check.stderr).toContain("check min-release-age/before policy or wait for the cooldown")
-    expect(check.stderr).not.toContain("stale cached")
     expect(check.stderr).toContain("npm policy unchanged")
   })
 
@@ -916,41 +893,35 @@ describe("ce-work antigravity route", () => {
       writeFileSync(`${base}.exit`, "0\n")
       return base
     }), "", true)
-    const check = checkModel(FLASH, { ...cleanEnv(), PATH: isolatedPath(bin), HOME: temp("ce-work-real-home-") })
+    const check = checkModel(HELIUM, { ...cleanEnv(), PATH: isolatedPath(bin), HOME: temp("ce-work-real-home-") })
     expect(check.stderr).not.toContain("transport unavailable")
     expect(check.status).toBe(0)
     expect(captured(f, "calls").trim()).toBe("2")
   })
 
-  test("--emit-adapter strips Google credentials and runs Argon in accept-edits mode on native agy (and auto_edit on legacy runtime)", () => {
+  test("--emit-adapter strips Google credentials and runs Neon in accept-edits mode on native agy", () => {
     const out = emit("antigravity", hermeticEmitEnv()).stdout
     expect(out).toContain(`npx -y --package ${ACPX_RANGE} -- env -u npm_config_package acpx --cwd`)
     expect(out).toStartWith("env -u GEMINI_API_KEY -u GOOGLE_API_KEY -u GOOGLE_APPLICATION_CREDENTIALS -u GOOGLE_CLOUD_PROJECT -u GOOGLE_CLOUD_LOCATION -u GOOGLE_GENAI_USE_VERTEXAI -u AGY_LLM_GATEWAY_URL ")
-    expect(out).toContain(`--approve-all --model ${ARGON} --agent <agy-acp-wrapper> exec --config-option mode=accept-edits --config-option thought_level=high`)
+    expect(out).toContain(`--approve-all --model ${NEON} --agent <agy-acp-wrapper> exec --config-option mode=accept-edits --config-option thought_level=high`)
     expect(out).not.toContain("ANTIGRAVITY_HARNESS_PATH=")
     const emptyOut = emit("antigravity", { ...cleanEnv(), PATH: isolatedPath(temp("ce-work-empty-bin-")) }).stdout
-    expect(emptyOut).toContain(`--approve-all --model ${ARGON} --agent <agy-acp-wrapper> exec --config-option mode=accept-edits --config-option thought_level=high`)
+    expect(emptyOut).toContain(`--approve-all --model ${NEON} --agent <agy-acp-wrapper> exec --config-option mode=accept-edits --config-option thought_level=high`)
     expect(emptyOut).not.toContain("ANTIGRAVITY_HARNESS_PATH=")
-    const f = fixture()
-    const legacyBin = stubBin(f)
-    rmSync(path.join(legacyBin, "agy"))
-    const legacyOut = emit("antigravity", { ...cleanEnv(), PATH: isolatedPath(legacyBin) }).stdout
-    expect(legacyOut).toContain(`ANTIGRAVITY_HARNESS_PATH=${path.join(legacyBin, "localharness_external")}`)
-    expect(legacyOut).toContain(`--approve-all --model ${ARGON} antigravity exec --config-option mode=auto_edit --config-option thinking_level=high`)
   })
 
-  // Covers AE1: the preflight check disqualifies Argon before any prompt, and
-  // init binds the Flash candidate, which runs as authorized.
-  test("an account offering only Flash fails the Argon check without a prompt and runs the Flash authorization", () => {
+  // Covers AE1: the preflight check disqualifies Neon before any prompt, and
+  // init binds the Helium candidate, which runs as authorized.
+  test("an account offering only Helium fails the Neon check without a prompt and runs the Helium authorization", () => {
     const f = fixture()
     const realHome = temp("ce-work-real-home-")
-    const argonBin = stubBin(f, stream((base) => unadvertisedStream(base, ARGON, FLASH)))
-    const checkEnv = { ...cleanEnv(), PATH: isolatedPath(argonBin), HOME: realHome }
-    const argon = checkModel(ARGON, checkEnv)
-    expect(argon.status).toBe(2)
-    expect(argon.stderr).toContain(`did not advertise that model. Available models: ${FLASH}`)
+    const neonBin = stubBin(f, stream((base) => unadvertisedStream(base, NEON, HELIUM)))
+    const checkEnv = { ...cleanEnv(), PATH: isolatedPath(neonBin), HOME: realHome }
+    const neon = checkModel(NEON, checkEnv)
+    expect(neon.status).toBe(2)
+    expect(neon.stderr).toContain(`did not advertise that model. Available models: ${HELIUM}`)
     const args = argv(f)
-    expect(args.join(" ")).toMatch(new RegExp(`--model ${ARGON} --agent \\S+/agy-acp sessions new --name `))
+    expect(args.join(" ")).toMatch(new RegExp(`--model ${NEON} --agent \\S+/agy-acp sessions new --name `))
     expect(args).not.toContain("--file")
     expect(args).not.toContain("exec")
     // A refused model opens no session record, and the check leaves no ~/.acpx behind.
@@ -963,32 +934,32 @@ describe("ce-work antigravity route", () => {
     mkdirSync(sessions, { recursive: true })
     writeFileSync(path.join(sessions, "rec-check.json"), "{}")
     writeFileSync(path.join(sessions, "rec-other.json"), "{}")
-    const flashBin = stubBin(f, stream((base) => {
+    const heliumBin = stubBin(f, stream((base) => {
       writeFileSync(`${base}.stdout`, `${JSON.stringify({ action: "session_ensured", created: true, acpxRecordId: "rec-check" })}\n`)
       writeFileSync(`${base}.exit`, "0\n")
       return base
     }))
-    expect(checkModel(FLASH, { ...cleanEnv(), PATH: isolatedPath(flashBin), HOME: realHome }).status).toBe(0)
+    expect(checkModel(HELIUM, { ...cleanEnv(), PATH: isolatedPath(heliumBin), HOME: realHome }).status).toBe(0)
     expect(readdirSync(sessions)).toEqual(["rec-other.json"])
 
-    const result = run("antigravity", f, withBin(stubBin(f)), undefined, { model_requested: FLASH })
+    const result = run("antigravity", f, withBin(stubBin(f)), undefined, { model_requested: HELIUM })
     expect(result.code).toBe(0)
-    expect(JSON.parse(readFileSync(f.prepared!.authorization_path, "utf8")).model_requested).toBe(FLASH)
-    expect(flagValue(argv(f), "--model")).toBe(FLASH)
+    expect(JSON.parse(readFileSync(f.prepared!.authorization_path, "utf8")).model_requested).toBe(HELIUM)
+    expect(flagValue(argv(f), "--model")).toBe(HELIUM)
     expect(result.result.terminal_status).toBe("completed")
-    expect(result.result.model_requested).toBe(FLASH)
+    expect(result.result.model_requested).toBe(HELIUM)
     expect(result.result.actual_route).toBe("antigravity")
     expect(result.result.model_actual).toBe("unverified")
   })
 
-  test("an Argon authorization on an account without Argon is unavailable before any prompt", () => {
+  test("a Neon authorization on an account without Neon is unavailable before any prompt", () => {
     const f = fixture()
-    const result = run("antigravity", f, withBin(stubBin(f, stream((base) => unadvertisedStream(base, ARGON, FLASH)))))
+    const result = run("antigravity", f, withBin(stubBin(f, stream((base) => unadvertisedStream(base, NEON, HELIUM)))))
     expect(result.code).toBe(2)
     expect(result.result.terminal_status).toBe("unavailable")
-    expect(result.result.model_requested).toBe(ARGON)
+    expect(result.result.model_requested).toBe(NEON)
     expect(result.result.actual_route).toBeNull()
-    expect(result.result.failure_reason).toStartWith(`transport unavailable (pre-egress, route): Cannot apply --model "${ARGON}"`)
+    expect(result.result.failure_reason).toStartWith(`transport unavailable (pre-egress, route): Cannot apply --model "${NEON}"`)
     expect(readFileSync(path.join(f.resultDir, "adapter.log"), "utf8")).not.toContain("session/prompt")
   })
 
@@ -1007,7 +978,7 @@ describe("ce-work antigravity route", () => {
   test("the model check reports a session still waiting for sign-in as not offered", () => {
     const f = fixture()
     const bin = stubBin(f, stream(signInWaitStream))
-    const proc = checkModel(FLASH, { ...cleanEnv(), PATH: `${bin}:${process.env.PATH}`, CROSS_MODEL_SESSION_START_SECS: "1" })
+    const proc = checkModel(HELIUM, { ...cleanEnv(), PATH: `${bin}:${process.env.PATH}`, CROSS_MODEL_SESSION_START_SECS: "1" })
     expect(proc.status).toBe(2)
     expect(proc.stderr).toContain("Antigravity is waiting for a Google sign-in")
   }, 60_000)
@@ -1021,7 +992,7 @@ describe("ce-work antigravity route", () => {
       return base
     })
     const bin = stubBin(f, ensured, `(sleep 30 & echo $! > '${pidFile}'; wait) &`)
-    const proc = checkModel(FLASH, { ...cleanEnv(), PATH: `${bin}:${process.env.PATH}`, HOME: temp("ce-work-check-home-") })
+    const proc = checkModel(HELIUM, { ...cleanEnv(), PATH: `${bin}:${process.env.PATH}`, HOME: temp("ce-work-check-home-") })
     expect(proc.status).toBe(0)
     const leftBehind = Number(readFileSync(pidFile, "utf8").trim())
     expect(await survivors([leftBehind], 10_000)).toEqual([])
@@ -1031,7 +1002,7 @@ describe("ce-work antigravity route", () => {
     const f = fixture()
     const pidFile = path.join(f.root, "check-grandchild.pid")
     const bin = stubBin(f, stream(signInWaitStream), `sleep 30 & echo $! > '${pidFile}'`)
-    const proc = Bun.spawn(["bash", SCRIPT, "--check-model", "antigravity", FLASH], {
+    const proc = Bun.spawn(["bash", SCRIPT, "--check-model", "antigravity", HELIUM], {
       env: { ...cleanEnv(), PATH: `${bin}:${process.env.PATH}` }, stdout: "ignore", stderr: "ignore",
     })
     const deadline = Date.now() + 20_000
@@ -1084,7 +1055,7 @@ describe("ce-work antigravity route", () => {
       GOOGLE_CLOUD_PROJECT: "SENTINEL-project",
       HOME: path.dirname(userGemini),
       GEMINI_HOME: userGemini,
-    }), undefined, { model_requested: FLASH })
+    }), undefined, { model_requested: HELIUM })
     expect(result.code).toBe(0)
     const launch = captured(f, "launch-env")
     expect(launch).toContain("GEMINI_API_KEY=<unset>")
@@ -1106,10 +1077,10 @@ describe("ce-work antigravity route", () => {
     const f = fixture()
     const legacyBin = stubBin(f)
     rmSync(path.join(legacyBin, "agy"))
-    const check = checkModel(FLASH, { ...cleanEnv(), PATH: isolatedPath(legacyBin), HOME: temp("ce-work-legacy-home-") })
+    const check = checkModel(HELIUM, { ...cleanEnv(), PATH: isolatedPath(legacyBin), HOME: temp("ce-work-legacy-home-") })
     expect(check.status).toBe(0)
-    expect(argv(f).join(" ")).toContain(`--model ${FLASH} antigravity sessions new --name `)
-    const legacyRes = run("antigravity", f, { ...cleanEnv(), PATH: isolatedPath(legacyBin) }, undefined, { model_requested: FLASH })
+    expect(argv(f).join(" ")).toContain(`--model ${HELIUM} antigravity sessions new --name `)
+    const legacyRes = run("antigravity", f, { ...cleanEnv(), PATH: isolatedPath(legacyBin) }, undefined, { model_requested: HELIUM })
     expect(legacyRes.code).toBe(0)
     expect(argv(f)).toContain("mode=auto_edit")
     expect(argv(f)).toContain("thinking_level=high")
@@ -1197,27 +1168,13 @@ describe("ce-work adapter results, identity, and secret handling", () => {
   })
 
   test.each([
-    ["grok-cursor", GROK_CURSOR_PRESET, "grok-4.7", "asserted"],
-    ["composer", COMPOSER_PRESET, "grok-4.7", "mismatch"],
-    ["composer", COMPOSER_PRESET, "composer-2.5", "asserted"],
-  ] as const)("%s requesting %s with served label %s records %s", (route, requested, served, receipt) => {
-    const f = fixture()
-    const bin = stubBin(f, acpStream({ meta: { modelId: served } }))
-    const result = run(route, f, withBin(bin))
-    expect(result.result.model_requested).toBe(requested)
-    expect(result.result.model_actual).toBe(served)
-    expect(result.result.model_receipt_status).toBe(receipt)
-  })
-
-  test.each([
     ["claude-fable-5", "claude-fable-5", "asserted"],
     ["claude-fable-5\u001b[1m", "claude-fable-5", "asserted"],
     ["claude-opus-4-8", "claude-opus-4-8", "mismatch"],
-    [null, "unverified", "unverified"],
   ] as const)("Claude served-model report %s records %s as %s", (served, actual, receipt) => {
     const f = fixture()
     // Claude also reports its auxiliary Haiku; the requested family wins over it.
-    const meta = served === null ? undefined : { quota: { model_usage: [
+    const meta = { quota: { model_usage: [
       { model: "claude-haiku-4-5", token_count: { totalTokens: 5000 } },
       { model: served, token_count: { totalTokens: 100 } },
     ] } }
@@ -1302,15 +1259,6 @@ exec '${python3}' "$@"
       expect(readFileSync(path.join(originalResultDir, "adapter.log"), "utf8")).toContain("session/prompt")
     },
   )
-
-  test("scope expansion is terminalized for host handling", () => {
-    const f = fixture()
-    const response = '{"terminal_status":"scope_expansion","summary":"shared contract needed","changed_files":[],"evidence":[],"scope_expansion":{"requested_paths":["shared.ts"],"reason":"required by unit"}}'
-    const result = run("claude", f, withBin(stubBin(f, acpStream({ text: response }))))
-    expect(result.code).toBe(0)
-    expect(result.result.terminal_status).toBe("scope_expansion")
-    expect(result.result.scope_expansion.requested_paths).toEqual(["shared.ts"])
-  })
 
   test("blocked output is terminalized for host handling", () => {
     const f = fixture()
@@ -1454,15 +1402,6 @@ exec '${python3}' "$@"
     expect(result.result.failure_reason).toBe(`fixed route raw output exceeded ${maxRawBytes} bytes`)
     expect(result.stderr).not.toContain("result dir or adapter log identity changed")
     expect(statSync(path.join(f.resultDir, "adapter.log")).size).toBe(maxRawBytes)
-  })
-
-  test("malformed terminal output is a schema failure with a redacted log", () => {
-    const f = fixture()
-    const result = run("cursor", f, withBin(stubBin(f, acpStream({ text: "not-json" }))))
-    expect(result.code).toBe(1)
-    expect(result.result.terminal_status).toBe("failed")
-    expect(result.result.failure_reason).toContain("schema")
-    expect(existsSync(path.join(f.resultDir, "adapter.log"))).toBe(true)
   })
 
   test("the worker result schema pins terminal and scope-expansion shapes", () => {

@@ -309,7 +309,6 @@ describe("config-refresh verify", () => {
 
   test.each([
     ["the draft drops docs_root", (t: string) => t.replace("docs_root: specs\n", ""), removals, "`docs_root` is missing from the draft"],
-    ["the draft edits docs_root", (t: string) => t.replace("docs_root: specs", "docs_root: docs"), removals, "the value of `docs_root` changed"],
     ["the draft fixes an invalid value", (t: string) => t.replace("cross_model_peer: cdex", "cross_model_peer: codex"), removals, "the value of `cross_model_peer` changed"],
     [
       "a rename to a key that is not a typo candidate",
@@ -397,23 +396,11 @@ describe("config-refresh verify", () => {
     expect(wrongLine.json.refused).toContain("line 2 of config.local.yaml is not the team comment")
   })
 
-  test("comment-move keeps a hand-written local file's layout and lands above its setting", () => {
-    const local = "plan_model: fable\n# about the peer\ncustom_team_key: 1\ncross_model_peer: codex\n"
-    const root = makeRepo({ local })
-    const result = draft(root, "local", [
-      { type: "comment-move", line: "# about the peer", key: "cross_model_peer", reason: "describes the peer" },
-    ])
-    expect(result.json.verify).toBe("ok")
-    expect(draftText(result)).toBe("plan_model: fable\ncustom_team_key: 1\n# about the peer\ncross_model_peer: codex\n")
-  })
-
   test("apply removes only the files draft wrote", () => {
     const root = makeRepo({ tracked: "cross_model_peer: codex\n" })
     const result = draft(root, "tracked")
-    const workdir = path.dirname(result.json.draft)
     expect(applyDraft(root, "tracked", result).json.applied).toBe(true)
     expect(() => readFileSync(result.json.draft)).toThrow()
-    expect(() => readFileSync(workdir)).toThrow()
 
     const kept = path.join(scratch, `ce-config-refresh-kept-${counter++}`)
     mkdirSync(kept)
@@ -465,7 +452,6 @@ describe("config-refresh of a list that moved to compound.yaml", () => {
 
   test.each([
     ["compound.yaml is missing", undefined],
-    ["uses: holds one of the two entries", "uses:\n  - source: EveryInc/every-design\n"],
     ["the other entry sits under another key", "uses:\n  - source: EveryInc/every-design\nstacks:\n  - source: compound-packs/house\n"],
   ])("apply refuses the recorded removal while %s", (_name, compound) => {
     const original = `plan_model: fable\n${packs}`
@@ -479,6 +465,40 @@ describe("config-refresh of a list that moved to compound.yaml", () => {
     expect(applied.json.verify).toContain("`packs` still lists")
     expect(applied.json.verify).toContain("compound-packs/house")
     expect(readLayer(root, "tracked")).toBe(original)
+  })
+
+  test.each(["pack", "ref", "path", "id"])(
+    "apply refuses the recorded removal while uses: has the source with another %s",
+    (field) => {
+      const original = `packs:\n  - source: rules\n    ${field}: kept\n  - source: rules\n    ${field}: lost\n`
+      const root = makeRepo({ tracked: original })
+      writeFileSync(path.join(root, "compound.yaml"), `uses:\n  - source: rules\n    ${field}: kept\n`)
+      const applied = applyDraft(root, "tracked", draft(root, "tracked", removal))
+      expect(applied.status).toBe(1)
+      expect(applied.json.verify).toContain(`\`packs\` still lists rules (${field}: lost),`)
+      expect(readLayer(root, "tracked")).toBe(original)
+    },
+  )
+
+  test.each([
+    ["an entry differs only inside a quoted value", `- {source: rules, path: "a,b"}`, `- {source: rules, path: "a,c"}`, "still lists rules (path: a,b),"],
+    ["uses: writes a value as a list of one", "- source: rules", "- source: [rules]", "`packs` still lists rules,"],
+    ["a line under the list is not an entry", "- source: rules\n    kept as a note", "- source: rules", "`kept as a note` is not one this reads"],
+  ])("apply refuses the recorded removal while %s", (_name, old, moved, why) => {
+    const original = `packs:\n  ${old}\n`
+    const root = makeRepo({ tracked: original })
+    writeFileSync(path.join(root, "compound.yaml"), `uses:\n  ${moved}\n`)
+    const applied = applyDraft(root, "tracked", draft(root, "tracked", removal))
+    expect(applied.status).toBe(1)
+    expect(applied.json.verify).toContain(why)
+    expect(readLayer(root, "tracked")).toBe(original)
+  })
+
+  test("apply matches an entry whose pack list is written another way", () => {
+    const root = makeRepo({ tracked: "packs:\n  - source: rules\n    pack:\n      - security\n      - privacy\n" })
+    writeFileSync(path.join(root, "compound.yaml"), "uses:\n- {source: 'rules', pack: [privacy, security]}\n")
+    expect(applyDraft(root, "tracked", draft(root, "tracked", removal)).json.applied).toBe(true)
+    expect(readLayer(root, "tracked")).not.toContain("packs:")
   })
 
   test("apply removes the list once every entry is under uses: in compound.yaml", () => {

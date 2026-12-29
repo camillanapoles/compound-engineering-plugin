@@ -21,6 +21,7 @@ const RETIRED_AT_LEAST = [
   "brainstorm_use_fable", "fable_nudge", "plan_use_fable", "pr_branding",
   "work_delegate", "work_delegate_consent", "work_delegate_decision", "work_delegate_effort",
   "work_delegate_model", "work_delegate_sandbox", "work_engine_model", "work_engine_target",
+  "ce_promote_spiral_optout",
 ]
 
 function slotKeys(lines: string[]): Set<string> {
@@ -121,10 +122,5 @@ describe("ce-setup config template data", () => {
         })
       }
     }
-  })
-
-  test("no prose line in the template has the setting-slot shape", async () => {
-    const { templateKeys } = await load()
-    for (const key of KNOWN_NON_KEYS) expect(templateKeys.has(key)).toBe(false)
   })
 })

@@ -14,6 +14,22 @@ WHY = {"contract-human": "The contract says a person looks at this kind of work.
        "origin-not-trusted": "AFG could not verify that all input to this work came from trusted sources.", "draft": "It is still a draft.",
        "guard-failed": "It loosens a check.",
        "target-merge-unpinned": "It lands on the approved branch, which only a person merges: GitHub pins a merge to the head commit, not to the base."}
+PARK_WHY = {"authority": "It is parked for a person to decide.",
+            "access": "It is parked because it needs access only a person has.",
+            "fact": "It is parked because it needs a fact only a person has."}
+
+
+def review_result(review):
+    if not review:
+        return "not done on this version"
+    if not review.get("ok"):
+        return "did not pass"
+    count = review.get("finding_count")
+    if type(count) is not int or count < 0:
+        return "passed"  # Older receipts did not record the number of findings.
+    if count == 0:
+        return "clean"
+    return f"passed with {count} finding{'s' if count != 1 else ''}"
 
 
 def build(core, repo, policy, rows, number, sha, shots):
@@ -37,6 +53,7 @@ def build(core, repo, policy, rows, number, sha, shots):
             return None, reasons
         title, subject, kind = job["what"], f"direct:{sha}", job.get("kind")
         hard, promised = facts["hard_limits"], facts.get("promised")
+    reasons = list(dict.fromkeys(reasons))
     kinds = core.kinds_of(policy, {"kind": kind}, facts.get("motion") or (number is None and job["motion"]))
     mb = core.git("merge-base", base, head).stdout.strip()
     files, add, cut = [], 0, 0
@@ -46,21 +63,25 @@ def build(core, repo, policy, rows, number, sha, shots):
         files.append(name)
     checks = []
     t = core.receipt(rows, subject, head, base, "test", checks=core.checks_id(policy), **core.ran_for(policy, kinds))
-    checks += [(x["run"], "passes" if x["exit"] == 0 else "FAILS") for x in (t or {}).get("ran", [])] or [("The tests", "not run on this version")]
+    checks += [(x["run"], "passes" if x["exit"] == 0 else "FAILS") for x in (t or {}).get("ran", [])] or [("Saved checks", "no recorded results on this version")]
     r = core.receipt(rows, subject, head, base, "review") or core.carried_review(rows, subject, head, base)
-    checks.append(("Independent review", "clean" if r and r.get("ok") else "found problems" if r else "not done on this version"))
+    checks.append(("Independent review", review_result(r)))
     for text in core.judged(policy, kinds):
         v = core.receipt(rows, subject, head, base, "rule", rule=core.rule_id(text))
         checks.append((text, ("yes: " if v["ok"] else "NO: ") + v.get("why", "") if v else "not confirmed on this version"))
     due = next((x.get("due") for x in reversed(rows) if x["event"] == "park" and x["item"] in (f"pr:{number}", f"commit:{sha}") and x.get("due")), None)
+    item = f"pr:{number}" if number is not None else f"commit:{head}"
+    parked = core.park_report(rows, item, head, core.park_lookup(rows))
+    park_why = PARK_WHY.get(parked["needs"]) if parked else None
+    why_you = [WHY[x] for x in reasons if x in WHY] + ([park_why] if park_why else [])
     terms = policy["contract"]["work"].get(kind) if policy.get("contract") and kind else None
     undoable = not any(w in " ".join(hard) for w in ("migration", "data-deletion", "release"))
     return {"title": title, "subject": subject, "url": url, "head": head, "kind": kind, "author": author, "files": files, "added": add, "removed": cut,
-            "why_you": [WHY[x] for x in reasons if x in WHY],
+            "why_you": why_you,
             "waiting_for": [x for x in reasons if x not in WHY], "checks": checks, "touches": hard, "shots": shots, "due": due, "by_hand": by_hand,
             "decider": promised and promised["by"], "late": promised and promised["late"], "examples": (terms or {}).get("examples") or "",
             "undo": f"git revert {'-m 1 ' if policy['autonomous_merge_method'] == 'merge' else ''}<the commit it lands as>" if undoable
-            else "This changes data or publishes something, so reverting the code does not undo it."}, []
+            else "If this changes data or publishes something, reverting the code does not undo it."}, []
 
 
 def render(p):

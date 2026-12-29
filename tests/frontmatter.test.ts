@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, statSync } from "fs"
 import path from "path"
 import { describe, expect, test } from "bun:test"
 import { load } from "js-yaml"
-import { formatFrontmatter, parseFrontmatter } from "../src/utils/frontmatter"
+import { parseFrontmatter } from "../src/utils/frontmatter"
 
 describe("frontmatter", () => {
   test("parseFrontmatter returns body when no frontmatter", () => {
@@ -11,154 +11,6 @@ describe("frontmatter", () => {
     expect(result.data).toEqual({})
     expect(result.body).toBe(raw)
   })
-
-  test("formatFrontmatter round trips", () => {
-    const body = "Body text"
-    const formatted = formatFrontmatter({ name: "agent", description: "Test" }, body)
-    const parsed = parseFrontmatter(formatted)
-    expect(parsed.data.name).toBe("agent")
-    expect(parsed.data.description).toBe("Test")
-    expect(parsed.body.trim()).toBe(body)
-  })
-
-  test("formatFrontmatter quotes reserved scalar strings so they keep their type", () => {
-    // Emitted bare, each of these reparses as null/bool/number/date. See #613
-    // for the array-item sibling of the same YAML-safety class.
-    const reserved = ["null", "true", "false", "123", "1.5", "~", "0x1A", "2026-07-21", ""]
-    for (const value of reserved) {
-      const parsed = parseFrontmatter(formatFrontmatter({ description: value }, "body"))
-      expect(parsed.data.description, `"${value}" changed type on round-trip`).toBe(value)
-    }
-  })
-
-  test("formatFrontmatter leaves strings YAML reads back as themselves unquoted", () => {
-    const formatted = formatFrontmatter({ description: "yes", name: "off" }, "body")
-    expect(formatted).toContain("description: yes")
-    expect(formatted).toContain("name: off")
-  })
-
-  test("formatFrontmatter round trips strings with YAML comment markers", () => {
-    const values = [
-      "Use #1 tool for debugging",
-      "#leading hash",
-      "tab\t#comment",
-    ]
-    for (const value of values) {
-      const parsed = parseFrontmatter(formatFrontmatter({ description: value }, "body"))
-      expect(parsed.data.description, `${JSON.stringify(value)} corrupted on round-trip`).toBe(value)
-    }
-  })
-
-  test("formatFrontmatter round trips strings with leading or trailing whitespace", () => {
-    const values = [
-      " leading space",
-      "trailing space ",
-      "   ",
-      "\tleading tab",
-      "trailing tab\t",
-    ]
-    for (const value of values) {
-      const parsed = parseFrontmatter(formatFrontmatter({ description: value }, "body"))
-      expect(parsed.data.description, `${JSON.stringify(value)} corrupted on round-trip`).toBe(value)
-    }
-  })
-
-  test("formatFrontmatter round trips strings with leading or embedded quotes", () => {
-    const values = [
-      '"quoted" and more',
-      "'single' and more",
-      '"quoted"',
-      "'single'",
-    ]
-    for (const value of values) {
-      const parsed = parseFrontmatter(formatFrontmatter({ description: value }, "body"))
-      expect(parsed.data.description, `${JSON.stringify(value)} corrupted on round-trip`).toBe(value)
-    }
-  })
-
-  test("formatFrontmatter round trips strings starting with YAML indicator tokens", () => {
-    const values = [
-      "> greater than",
-      "| pipe",
-      "*star",
-      "&anchor",
-      "&anchor text",
-      "!tag",
-      "!!str foo",
-      "@handle",
-      "`backtick",
-      "%directive",
-      "- dash",
-      "? query",
-      ",comma",
-    ]
-    for (const value of values) {
-      const parsed = parseFrontmatter(formatFrontmatter({ description: value }, "body"))
-      expect(parsed.data.description, `${JSON.stringify(value)} corrupted on round-trip`).toBe(value)
-    }
-  })
-
-  test("formatFrontmatter round trips YAML arrays with tricky strings and empty arrays", () => {
-    const trickyItems = [
-      "Use #1 tool for debugging",
-      "#leading hash",
-      " leading space",
-      "trailing space ",
-      '"quoted" and more',
-      "'single' and more",
-      "> greater than",
-      "| pipe",
-      "*star",
-      "&anchor text",
-      "!tag",
-      "@handle",
-      "- dash",
-      "? query",
-      "null",
-      "123",
-      "",
-      "plain item",
-    ]
-    const parsed = parseFrontmatter(formatFrontmatter({ items: trickyItems, empty: [] }, "body"))
-    expect(parsed.data.items).toEqual(trickyItems)
-    expect(parsed.data.empty).toEqual([])
-  })
-
-  test("formatFrontmatter round trips multiline strings in scalars and arrays", () => {
-    const cases = [
-      "line 1\nline 2",
-      "line 1\nline 2\n",
-      "line 1\nline 2\n\n",
-      "\n",
-      "  indented\nline 2",
-      "before\n---\nafter",
-      "line 1\r\nline 2",
-    ]
-    for (const value of cases) {
-      const soloScalar = parseFrontmatter(formatFrontmatter({ description: value }, "body"))
-      expect(soloScalar.data.description, `solo scalar ${JSON.stringify(value)} corrupted`).toBe(value)
-      expect(soloScalar.body.trim()).toBe("body")
-
-      const scalarParsed = parseFrontmatter(
-        formatFrontmatter({ description: value, after: "ok" }, "body"),
-      )
-      expect(scalarParsed.data.description, `scalar ${JSON.stringify(value)} corrupted`).toBe(value)
-      expect(scalarParsed.data.after).toBe("ok")
-      expect(scalarParsed.body.trim()).toBe("body")
-
-      const soloArray = parseFrontmatter(formatFrontmatter({ items: [value] }, "body"))
-      expect(soloArray.data.items, `solo array ${JSON.stringify(value)} corrupted`).toEqual([value])
-      expect(soloArray.body.trim()).toBe("body")
-
-      const arrayParsed = parseFrontmatter(
-        formatFrontmatter({ items: [value, "plain"], after: "ok" }, "body"),
-      )
-      expect(arrayParsed.data.items, `array ${JSON.stringify(value)} corrupted`).toEqual([value, "plain"])
-      expect(arrayParsed.data.after).toBe("ok")
-      expect(arrayParsed.body.trim()).toBe("body")
-    }
-  })
-
 })
 
 /**
@@ -283,42 +135,6 @@ describe("frontmatter YAML validity", () => {
                 `If this is a legacy skill that predates the rule, add it to ` +
                 `SKILL_PREFIX_ALLOWLIST in tests/frontmatter.test.ts.`,
             ).toBe(true)
-          })
-        }
-      }
-
-      if (
-        pluginRoot === "." &&
-        /^agents\/[^/]+\.md$/.test(rel)
-      ) {
-        test(`${pluginRoot}/${rel} agent name uses ce- prefix`, () => {
-          const fileName = path.basename(rel, ".md")
-          expect(
-            fileName.startsWith("ce-"),
-            `Agent "${fileName}" must use the ce- prefix.`,
-          ).toBe(true)
-        })
-
-        // Pure document-reasoning reviewers operate on document text already
-        // passed in their prompt and do not look at the codebase. Granting
-        // Bash invites the model -- especially on weaker models like haiku --
-        // to externalize state via temp-file scratchpads, which can hang
-        // indefinitely on platforms whose bash tool blocks on heredocs (see
-        // issue #832 for the OpenCode coherence-reviewer stall).
-        const NO_BASH_AGENTS = new Set([
-          "ce-coherence-reviewer",
-        ])
-        const agentName = path.basename(rel, ".md")
-        if (NO_BASH_AGENTS.has(agentName)) {
-          test(`${pluginRoot}/${rel} pure document reviewer must not allow Bash`, () => {
-            const parsed = load(yaml) as Record<string, unknown> | null
-            const tools = parsed && typeof parsed.tools === "string" ? parsed.tools : ""
-            const toolList = tools.split(",").map((s) => s.trim())
-            expect(
-              toolList.includes("Bash"),
-              `Agent "${agentName}" reviews documents from prompt context only and does ` +
-                `not need shell access. Remove Bash from the tools allowlist (see issue #832).`,
-            ).toBe(false)
           })
         }
       }

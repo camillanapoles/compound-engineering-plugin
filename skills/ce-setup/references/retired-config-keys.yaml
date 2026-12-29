@@ -7,12 +7,16 @@
 #                   A migration never overrides a target that is already set.
 # kind: relocate -- the setting's list entries moved to key `target` of `file`,
 #                   a path from the repository root. /ce-setup keeps the setting
-#                   until every entry's `source` is there.
+#                   until every entry is there with the same fields.
 # reason         -- one line shown to the user and recorded with the change.
 
 brainstorm_use_fable:
   kind: remove
   reason: "No longer does anything and only ever applied on Claude Code; to send approach generation to another model, set brainstorm_model, which applies on every harness."
+
+ce_promote_spiral_optout:
+  kind: remove
+  reason: "No longer does anything; the skill that read it was removed."
 
 fable_nudge:
   kind: remove
